@@ -45,7 +45,7 @@ impl BookPreset {
     /// Trim size in inches: (w, h).
     pub fn trim_inches(&self) -> (f64, f64) {
         let (w, h) = self.trim_px();
-        (f64::from(w) / 300.0, f64::from(h) / 300.0)
+        (f64::from(w) / PX_PER_IN, f64::from(h) / PX_PER_IN)
     }
 
     /// (min, default max) counted interior pages.
@@ -1781,12 +1781,13 @@ pub fn render_book(
     // Covers are drawn inside the cover safe margin, then framed out to
     // the full page: the board wrap and trim take only that frame.
     let (inner, margin) = cover_inner((tw, th), safe);
-    let (cover_tiles, cover) = match &opts.front_cover_image {
+    let (cover_tiles, cover, cover_art) = match &opts.front_cover_image {
         // The owner's picture on the front.
         Some(front) => (
             vec![],
             image_cover(front, inner, &cover_jpg, &mut fallbacks)
                 .and_then(|c| frame_cover(&c, (tw, th), margin, true, &mut fallbacks)),
+            CoverArt::OwnerPicture,
         ),
         None => {
             let tiles = cover_picks(photos, &opening);
@@ -1800,33 +1801,42 @@ pub fn render_book(
                 &mut fallbacks,
             )
             .and_then(|c| frame_cover(&c, (tw, th), margin, false, &mut fallbacks));
-            (tiles, cover)
+            (tiles, cover, CoverArt::Collage)
         }
     };
-    let back_cover = if opts.front_cover_image.is_some() && opts.back_cover_image.is_none() {
-        // Under the owner's front cover and no back of their own, the back
-        // shows the places themselves, without the family: the owner's
-        // cover pins first (chosen sights, printed or not), then automatic
-        // picks from shots the pages do not print.
-        let printed: HashSet<&str> = photos.iter().map(|p| p.asset_id.as_str()).collect();
-        let unprinted: Vec<&BookPhoto> = viable
-            .iter()
-            .filter(|p| p.cover_focus.is_some() || !printed.contains(p.asset_id.as_str()))
-            .collect();
-        let sights = sight_picks(&unprinted);
-        draw_sights_mosaic(
-            &unprinted,
-            &sights,
-            inner,
-            &fit,
-            &back_cover_jpg,
-            &mut fallbacks,
-        )
-        .and_then(|c| frame_cover(&c, (tw, th), margin, false, &mut fallbacks))
-    } else {
-        make_back_cover(opts, inner, &back_cover_jpg, &mut fallbacks)
-            .and_then(|c| frame_cover(&c, (tw, th), margin, true, &mut fallbacks))
-    };
+    let (back_cover, back_art) =
+        if opts.front_cover_image.is_some() && opts.back_cover_image.is_none() {
+            // Under the owner's front cover and no back of their own, the back
+            // shows the places themselves, without the family: the owner's
+            // cover pins first (chosen sights, printed or not), then automatic
+            // picks from shots the pages do not print.
+            let printed: HashSet<&str> = photos.iter().map(|p| p.asset_id.as_str()).collect();
+            let unprinted: Vec<&BookPhoto> = viable
+                .iter()
+                .filter(|p| p.cover_focus.is_some() || !printed.contains(p.asset_id.as_str()))
+                .collect();
+            let sights = sight_picks(&unprinted);
+            let back = draw_sights_mosaic(
+                &unprinted,
+                &sights,
+                inner,
+                &fit,
+                &back_cover_jpg,
+                &mut fallbacks,
+            )
+            .and_then(|c| frame_cover(&c, (tw, th), margin, false, &mut fallbacks));
+            (back, CoverArt::Sights)
+        } else {
+            // The owner's own back, else the route map.
+            let back = make_back_cover(opts, inner, &back_cover_jpg, &mut fallbacks)
+                .and_then(|c| frame_cover(&c, (tw, th), margin, true, &mut fallbacks));
+            let art = if opts.back_cover_image.is_some() {
+                CoverArt::OwnerPicture
+            } else {
+                CoverArt::RouteMap
+            };
+            (back, art)
+        };
     let covers = (cover.as_deref(), back_cover.as_deref());
     let mut cursor = 0usize;
     let mut page_no = 0usize;
@@ -2225,22 +2235,8 @@ pub fn render_book(
             counted,
             captions_burned,
             (
-                cover.as_ref().map(|_| {
-                    if opts.front_cover_image.is_some() {
-                        CoverArt::OwnerPicture
-                    } else {
-                        CoverArt::Collage
-                    }
-                }),
-                back_cover.as_ref().map(|_| {
-                    if opts.back_cover_image.is_some() {
-                        CoverArt::OwnerPicture
-                    } else if opts.front_cover_image.is_some() {
-                        CoverArt::Sights
-                    } else {
-                        CoverArt::RouteMap
-                    }
-                }),
+                cover.as_ref().map(|_| cover_art),
+                back_cover.as_ref().map(|_| back_art),
             ),
         ),
     )
@@ -2545,8 +2541,9 @@ fn one_line_heading(heading: String, slot: &[&BookPhoto], plate_w: f64) -> Strin
 /// [`PLACES_PT`] beneath.
 fn heading_fits_one_line(text: &str, plate_w: f64) -> bool {
     let (day, places) = heading_parts(text);
-    fits_one_line(day, f64::from(TITLE_PT), 14.0, plate_w)
-        && places.is_none_or(|p| fits_one_line(p, f64::from(PLACES_PT), 14.0, plate_w))
+    let inset = f64::from(TITLE_INSET_PT);
+    fits_one_line(day, f64::from(TITLE_PT), inset, plate_w)
+        && places.is_none_or(|p| fits_one_line(p, f64::from(PLACES_PT), inset, plate_w))
 }
 
 /// A day heading split into its day and date ("Day 7 · Fri, Oct 9") and
@@ -2784,7 +2781,7 @@ fn collapse_lines(lines: Vec<String>, kind: PageKind) -> Vec<String> {
         && fits_one_line(
             &caps[..3].join(" \u{b7} "),
             f64::from(CAPTION_PT),
-            9.0,
+            f64::from(CAPTION_INSET_PT),
             MAX_PLATE_IN,
         );
     caps.truncate(if three_fit { 3 } else { 2 });
@@ -2927,6 +2924,17 @@ fn decode_via_ffmpeg(ffmpeg_bin: &str, path: &std::path::Path) -> Option<RgbImag
     image::open(&png.path).ok().map(|d| d.to_rgb8())
 }
 
+/// The book's dark ground, behind whole photos, mosaics and maps.
+const PAGE_BG: Rgb<u8> = Rgb([18, 20, 26]);
+
+/// Print resolution of every page and cover.
+const PX_PER_IN: f64 = 300.0;
+
+/// `inches` in print pixels.
+fn in_px(inches: f64) -> u32 {
+    (inches * PX_PER_IN).round() as u32
+}
+
 fn solid(w: u32, h: u32, c: Rgb<u8>) -> RgbImage {
     let mut img = RgbImage::new(w, h);
     for p in img.pixels_mut() {
@@ -2948,19 +2956,29 @@ fn fit_photo_focused(
     fit: &Fit,
     fb: &mut Vec<String>,
 ) -> RgbImage {
-    fit_photo_trimmed(p, focus, size, reserve, whole_if_cut, (0, 0, 0, 0), fit, fb)
+    fit_photo_trimmed(p, focus, size, reserve, whole_if_cut, NO_TRIM, fit, fb)
 }
 
 /// How much a print service may trim off a page edge (in): cuts measured
 /// on uploaded books reached about 0.4 in.
 const TRIM_ALLOW_IN: f64 = 0.4;
 
-/// [`TRIM_ALLOW_IN`] in pixels at 300 dpi.
-const TRIM_ALLOW_PX: u32 = (TRIM_ALLOW_IN * 300.0) as u32;
+/// [`TRIM_ALLOW_IN`] in print pixels.
+const TRIM_ALLOW_PX: u32 = (TRIM_ALLOW_IN * PX_PER_IN) as u32;
 
 /// Pixels on each side (left, top, right, bottom) of a cell that run off
 /// the page into what the service may trim.
 type Sides = (u32, u32, u32, u32);
+
+/// A cell that runs off no page edge.
+const NO_TRIM: Sides = (0, 0, 0, 0);
+
+/// [`TRIM_ALLOW_PX`] on each side (left, top, right, bottom) that runs off
+/// the page.
+fn trim_sides(left: bool, top: bool, right: bool, bottom: bool) -> Sides {
+    let a = |off: bool| if off { TRIM_ALLOW_PX } else { 0 };
+    (a(left), a(top), a(right), a(bottom))
+}
 
 /// [`fit_photo_focused`] for a cell whose `trim` sides run off the page:
 /// faces are framed in the part of the cell the trim cannot reach, and the
@@ -2997,41 +3015,40 @@ fn fit_photo_trimmed(
         f64::from(th.saturating_sub(t + b).max(th / 2).max(1)),
     );
     let reserve_in = ((reserve * th_f - f64::from(b)).max(0.0) / ih).clamp(0.0, 1.0);
-    let (window, cut) = match focus {
-        // The owner's focus wins: they saw what the detector missed.
+    // Only a photo left to the detector pays for a detection.
+    let faces = match (focus, fit.faces) {
+        (None, Some(f)) => fit
+            .found
+            .borrow_mut()
+            .entry(p.asset_id.clone())
+            .or_insert_with(|| (f.0)(&src))
+            .clone(),
+        _ => vec![],
+    };
+    // The source window for a `size` cell and whether it cuts a face. The
+    // owner's focus wins: they saw what the detector missed.
+    let frame = |size: (f64, f64), reserve: f64| match focus {
         Some((fx, fy)) => (
-            focus_window(sw, sh, iw, ih, (f64::from(fx), f64::from(fy))),
+            focus_window(sw, sh, size.0, size.1, (f64::from(fx), f64::from(fy))),
             false,
         ),
-        None => {
-            // Only a photo left to the detector pays for a detection.
-            let faces = match fit.faces {
-                Some(f) => fit
-                    .found
-                    .borrow_mut()
-                    .entry(p.asset_id.clone())
-                    .or_insert_with(|| (f.0)(&src))
-                    .clone(),
-                None => vec![],
-            };
-            let inner = frame_photo(p, (sw, sh), (iw, ih), &faces, reserve_in);
-            if inner.1 && trim != (0, 0, 0, 0) {
-                // Everyone fits the whole cell but not the part clear of
-                // the trim: near the edge beats left out.
-                let whole_cell = frame_photo(p, (sw, sh), (tw_f, th_f), &faces, reserve);
-                if !whole_cell.1 {
-                    return crop_window(&src, whole_cell.0, tw, th);
-                }
-            }
-            inner
-        }
+        None => frame_photo(p, (sw, sh), size, &faces, reserve),
     };
-    // Carry the window out over the trimmed sides, shifted back inside the
-    // photo where it runs out; a photo with no pixels to spare is framed
-    // for the whole cell instead.
-    let window = if trim == (0, 0, 0, 0) {
-        window
+    let (window, cut) = frame((iw, ih), reserve_in);
+    let (window, cut) = if trim == NO_TRIM {
+        (window, cut)
     } else {
+        if cut {
+            // Everyone fits the whole cell but not the part clear of the
+            // trim: near the edge beats left out.
+            let whole_cell = frame((tw_f, th_f), reserve);
+            if !whole_cell.1 {
+                return crop_window(&src, whole_cell.0, tw, th);
+            }
+        }
+        // Carry the window out over the trimmed sides, shifted back inside
+        // the photo where it runs out; a photo with no pixels to spare is
+        // framed for the whole cell instead.
         let per = window.2 / iw;
         let full = (
             window.0 - f64::from(l) * per,
@@ -3041,24 +3058,17 @@ fn fit_photo_trimmed(
         );
         if full.2 <= sw + 0.5 && full.3 <= sh + 0.5 {
             (
-                full.0.clamp(0.0, (sw - full.2).max(0.0)),
-                full.1.clamp(0.0, (sh - full.3).max(0.0)),
-                full.2.min(sw),
-                full.3.min(sh),
+                (
+                    full.0.clamp(0.0, (sw - full.2).max(0.0)),
+                    full.1.clamp(0.0, (sh - full.3).max(0.0)),
+                    full.2.min(sw),
+                    full.3.min(sh),
+                ),
+                cut,
             )
         } else {
-            match focus {
-                Some((fx, fy)) => focus_window(sw, sh, tw_f, th_f, (f64::from(fx), f64::from(fy))),
-                None => {
-                    let faces = fit
-                        .found
-                        .borrow()
-                        .get(&p.asset_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    frame_photo(p, (sw, sh), (tw_f, th_f), &faces, reserve).0
-                }
-            }
+            // Framed afresh for the whole cell, so its own face check counts.
+            frame((tw_f, th_f), reserve)
         }
     };
     // Shown whole only when that still fills most of the cell: a 4:3 photo
@@ -3450,7 +3460,9 @@ fn draw_fullbleed(
     // people at its sides: then the whole photo sits on the page instead,
     // above the strip.
     let cuts_faces = p.crop_focus.is_none() && frame_cuts(p, f64::from(tw), f64::from(th), reserve);
-    if cuts_faces {
+    // `--whole` gets the same safe-zone inset, so the trim never takes
+    // the edges the owner asked to keep.
+    if p.whole || cuts_faces {
         let src = load(p, ff.ffmpeg, fb);
         return save_jpg(
             &contain_on_page(&src, tw, th, strip_px, safe_inset_px(safe)),
@@ -3464,10 +3476,8 @@ fn draw_fullbleed(
             (tw, th),
             reserve,
             true,
-            {
-                let a = TRIM_ALLOW_PX;
-                (a, a, a, if strip_px > 0 { 0 } else { a })
-            },
+            // A caption strip covers the bottom edge.
+            trim_sides(true, true, true, strip_px == 0),
             ff,
             fb,
         ),
@@ -3490,7 +3500,7 @@ fn contain_on_page(src: &RgbImage, tw: u32, th: u32, strip_px: u32, inset: u32) 
         ((f64::from(src.height()) * scale).round() as u32).clamp(1, avail_h),
     );
     let fitted = image::imageops::resize(src, w, h, image::imageops::FilterType::Lanczos3);
-    let mut page = solid(tw, th, Rgb([18, 20, 26]));
+    let mut page = solid(tw, th, PAGE_BG);
     image::imageops::replace(
         &mut page,
         &fitted,
@@ -3503,7 +3513,7 @@ fn contain_on_page(src: &RgbImage, tw: u32, th: u32, strip_px: u32, inset: u32) 
 /// Pixels (at 300 dpi) of the widest side safe margin: what a page shown
 /// whole keeps clear on every side.
 fn safe_inset_px(safe: SafeZone) -> u32 {
-    (safe.edge_in.max(safe.gutter_in) * 300.0).round() as u32
+    in_px(safe.edge_in.max(safe.gutter_in))
 }
 
 fn draw_half(
@@ -3833,7 +3843,7 @@ fn draw_grid(
     ff: &Fit,
     fb: &mut Vec<String>,
 ) -> Result<(), crate::MediaError> {
-    let mut page = solid(tw, th, Rgb([18, 20, 26]));
+    let mut page = solid(tw, th, PAGE_BG);
     for (k, (p, &(x, y, w, h))) in slot.iter().zip(cells).enumerate() {
         let (x, y) = (x.round() as u32, y.round() as u32);
         let (w, h) = (
@@ -3845,13 +3855,7 @@ fn draw_grid(
         let bar = bars.get(k).copied().unwrap_or(0).min(h / 2);
         let h = h - bar;
         // Sides that run off the page keep faces clear of the trim.
-        let a = TRIM_ALLOW_PX;
-        let trim = (
-            if x == 0 { a } else { 0 },
-            if y == 0 { a } else { 0 },
-            if x + w >= tw { a } else { 0 },
-            if y + h >= th { a } else { 0 },
-        );
+        let trim = trim_sides(x == 0, y == 0, x + w >= tw, y + h >= th);
         let fit = fit_photo_trimmed(
             p,
             p.crop_focus,
@@ -3892,7 +3896,7 @@ fn draw_text_placeholder(
     th: u32,
     out: &Path,
 ) -> Result<(), crate::MediaError> {
-    let mut page = solid(tw, th, Rgb([18, 20, 26]));
+    let mut page = solid(tw, th, PAGE_BG);
     let rule_y = th / 2;
     for y in rule_y..(rule_y + (th / 200).max(4)) {
         for x in tw / 4..tw * 3 / 4 {
@@ -3986,8 +3990,12 @@ const BOOK_FONT_FILES: [(&str, &[u8]); 5] = [
 fn book_font_dir() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let dir =
-            std::env::temp_dir().join(format!("triptape-book-fonts-{}", env!("CARGO_PKG_VERSION")));
+        // The user's own cache, not a shared temp dir another user could
+        // plant fonts or symlinks in.
+        let dir = dirs::cache_dir()?
+            .join(triptape_core::settings::APP_IDENTIFIER)
+            .join("book-fonts")
+            .join(env!("CARGO_PKG_VERSION"));
         std::fs::create_dir_all(&dir).ok()?;
         for (name, bytes) in BOOK_FONT_FILES {
             let path = dir.join(name);
@@ -3995,7 +4003,15 @@ fn book_font_dir() -> Option<PathBuf> {
             if !fresh {
                 // Write beside, then rename: another export may be reading.
                 let tmp = dir.join(format!("{name}.{}", std::process::id()));
-                std::fs::write(&tmp, bytes).ok()?;
+                // A fresh file, never following whatever sits at `tmp`.
+                let _ = std::fs::remove_file(&tmp);
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                    .ok()?;
+                std::io::Write::write_all(&mut f, bytes).ok()?;
+                drop(f);
                 std::fs::rename(&tmp, &path).ok()?;
             }
         }
@@ -4006,9 +4022,7 @@ fn book_font_dir() -> Option<PathBuf> {
 
 /// Typst arguments that add the bundled book fonts.
 fn font_args() -> Vec<std::ffi::OsString> {
-    book_font_dir()
-        .map(|d| vec!["--font-path".into(), d.into_os_string()])
-        .unwrap_or_default()
+    crate::titlecard::font_path_args(book_font_dir().as_deref())
 }
 
 /// The sans for datelines and grid captions, with the same fallback.
@@ -4129,7 +4143,7 @@ fn draw_cover_collage(
     // ever sit under the title.
     let band_h = th / 6;
     let tile_h = (th - band_h - gap * (rows + 1)) / rows;
-    let mut canvas = solid(tw, th, Rgb([18, 20, 26]));
+    let mut canvas = solid(tw, th, PAGE_BG);
     for (k, pi) in picks.iter().enumerate() {
         let (cx, cy) = ((k as u32) % cols, (k as u32) / cols);
         let p = &photos[*pi];
@@ -4229,9 +4243,7 @@ fn save_cover(
 /// The size covers are drawn at inside a `size` cover, and the margin (px)
 /// around them: [`SafeZone::cover_in`] at 300 dpi.
 fn cover_inner((tw, th): (u32, u32), safe: SafeZone) -> ((u32, u32), u32) {
-    let m = ((safe.cover_in * 300.0).round() as u32)
-        .min(tw / 8)
-        .min(th / 8);
+    let m = in_px(safe.cover_in).min(tw / 8).min(th / 8);
     ((tw - 2 * m, th - 2 * m), m)
 }
 
@@ -4246,7 +4258,8 @@ fn frame_cover(
     blur: bool,
     fallbacks: &mut Vec<String>,
 ) -> Option<PathBuf> {
-    let framed = open_oriented(path)
+    // Just written upright: no orientation to read.
+    let framed = image::open(path)
         .map_err(|e| crate::MediaError::Io(format!("{}: {e}", path.display())))
         .map(|img| framed_cover(&img.to_rgb8(), (tw, th), margin, blur));
     save_cover(framed, path, "cover frame", fallbacks)
@@ -4268,20 +4281,20 @@ fn framed_cover(inner: &RgbImage, (tw, th): (u32, u32), margin: u32, blur: bool)
         }
         image::imageops::resize(&soft, tw, th, image::imageops::FilterType::Triangle)
     } else {
-        solid(tw, th, Rgb([18, 20, 26]))
+        solid(tw, th, PAGE_BG)
     };
     let (iw, ih) = (tw.saturating_sub(2 * margin), th.saturating_sub(2 * margin));
     let fitted = if inner.dimensions() == (iw, ih) {
-        inner.clone()
+        std::borrow::Cow::Borrowed(inner)
     } else {
-        image::imageops::resize(
+        std::borrow::Cow::Owned(image::imageops::resize(
             inner,
             iw.max(1),
             ih.max(1),
             image::imageops::FilterType::Lanczos3,
-        )
+        ))
     };
-    image::imageops::replace(&mut canvas, &fitted, i64::from(margin), i64::from(margin));
+    image::imageops::replace(&mut canvas, &*fitted, i64::from(margin), i64::from(margin));
     canvas
 }
 
@@ -4372,7 +4385,7 @@ fn draw_sights_mosaic(
     // At least a pixel a tile, however small the canvas.
     let tile_w = (tw.saturating_sub(gap * (cols + 1)) / cols).max(1);
     let tile_h = (th.saturating_sub(gap * (cols + 1)) / cols).max(1);
-    let mut canvas = solid(tw, th, Rgb([18, 20, 26]));
+    let mut canvas = solid(tw, th, PAGE_BG);
     for (k, &pi) in picks.iter().take(n).enumerate() {
         let (cx, cy) = ((k as u32) % cols, (k as u32) / cols);
         let p = photos[pi];
@@ -4483,30 +4496,26 @@ fn write_typst_and_compile(
             // [`page_caption`] already punctuates: "…for 8 years. ·
             // Paradox Singapore" keeps its full stop.
             let clean: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
-            let plate_w = safe.plate_w(tw_in, title_page);
             let body = if title_page && clean.len() > 1 {
                 // The day heading on its own line; the owner's words and
                 // the places beneath it in caption size, never fused into
                 // one three-line block.
                 let rest = title_rest_lines(&clean[1..])
                     .iter()
-                    .map(|l| measured(l, caption_markup(l)))
+                    .map(|l| measured(l))
                     .collect::<Vec<_>>()
                     .join(" \\ ");
-                strip_pt = title_strip_pt(&clean, size, inset, plate_w);
                 format!("{} \\ #v(2pt){}", heading_markup(clean[0], size), rest)
             } else if title_page {
-                strip_pt = heading_height_pt(clean[0], size, inset, plate_w);
                 heading_markup(clean[0], size)
             } else {
-                strip_pt = lines_height_pt(&clean, size, inset, plate_w);
                 title_rest_lines(&clean)
                     .iter()
                     .map(|l| caption_markup(l))
                     .collect::<Vec<_>>()
                     .join(" \\ ")
             };
-            strip_pt += safe.edge_in * 72.0;
+            strip_pt = plate_height_pt(&clean, title_page, safe, tw_in);
             typ.push_str(&plate_typ(
                 (mx, my),
                 (tw_in, th_in),
@@ -4664,7 +4673,8 @@ fn cell_caption_lines(
     page_no: usize,
 ) -> usize {
     let w_in = preset.trim_inches().0;
-    let usable_pt = (cell_text_w_in(rect, w_in, safe.sides(page_no)) * 72.0 - 16.0).max(36.0);
+    let text_w = cell_text_span(rect, w_in, safe.sides(page_no)).map_or(0.5, |(_, w)| w);
+    let usable_pt = (text_w * 72.0 - 16.0).max(36.0);
     let size = f64::from(CELL_PT);
     (text.chars().count() as f64 * size * 0.55 / usable_pt)
         .ceil()
@@ -4680,32 +4690,41 @@ fn cell_lift_pt(rect: Rect, strip_pt: f64, safe: SafeZone, page_h: f64) -> f64 {
     (bottom_pt - (page_h * 72.0 - floor_pt)).max(0.0)
 }
 
-/// Width (in) a cell caption may wrap to: the cell, less any part of it
-/// outside the side safe lines `(left, right)`.
-fn cell_text_w_in((x, _, w, _): Rect, page_w: f64, (l, r): (f64, f64)) -> f64 {
+/// Where (left edge, width; in) a cell caption may wrap: the cell, less
+/// any part of it outside the side safe lines `(left, right)`; `None` when
+/// under half an inch is left.
+fn cell_text_span((x, _, w, _): Rect, page_w: f64, (l, r): (f64, f64)) -> Option<(f64, f64)> {
     let x0 = (x * page_w).max(l);
     let x1 = ((x + w) * page_w).min(page_w - r);
-    (x1 - x0).max(0.5)
+    (x1 - x0 >= 0.5).then_some((x0, x1 - x0))
 }
 
 /// Pixels of a page (`th` tall at 300 dpi) the bottom caption strip takes:
-/// the plate ([`strip_height_pt`] at the size the burn uses, large for
-/// titles and day banners) plus the safe margin under it.
+/// [`plate_height_pt`].
 fn strip_px(lines: &[String], title: bool, preset: BookPreset, safe: SafeZone, th: u32) -> u32 {
     if lines.is_empty() {
         return 0;
     }
-    let (size, inset) = plate_type(title);
     let (w_in, h_in) = preset.trim_inches();
-    let plate_w = safe.plate_w(w_in, title);
-    let pt = if title && lines.len() > 1 {
+    let pt = plate_height_pt(lines, title, safe, w_in);
+    (pt / (h_in * 72.0) * f64::from(th)).round() as u32
+}
+
+/// Height (pt) of a page's caption plate of `lines` as the burn sets it
+/// (large for titles and day banners) on a `page_w`-inch page, plus the
+/// safe margin under it: the one measure the page JPEG's strip and the
+/// burned plate share.
+fn plate_height_pt<S: AsRef<str>>(lines: &[S], title: bool, safe: SafeZone, page_w: f64) -> f64 {
+    let (size, inset) = plate_type(title);
+    let plate_w = safe.plate_w(page_w, title);
+    let plate = if title && lines.len() > 1 {
         title_strip_pt(lines, size, inset, plate_w)
     } else if title {
-        heading_height_pt(&lines[0], size, inset, plate_w)
+        heading_height_pt(lines[0].as_ref(), size, inset, plate_w)
     } else {
         lines_height_pt(lines, size, inset, plate_w)
-    } + safe.edge_in * 72.0;
-    (pt / (h_in * 72.0) * f64::from(th)).round() as u32
+    };
+    plate + safe.edge_in * 72.0
 }
 
 /// Day titles and chapter headings (pt).
@@ -4719,12 +4738,17 @@ const DATELINE_PT: u32 = 10;
 /// Captions on one grid photo (pt).
 const CELL_PT: u32 = 10;
 
+/// Padding (pt) inside a heading plate.
+const TITLE_INSET_PT: u32 = 14;
+/// Padding (pt) inside a page caption plate.
+const CAPTION_INSET_PT: u32 = 9;
+
 /// (type size, plate inset) in pt for a page caption plate.
 fn plate_type(title: bool) -> (u32, u32) {
     if title {
-        (TITLE_PT, 14)
+        (TITLE_PT, TITLE_INSET_PT)
     } else {
-        (CAPTION_PT, 9)
+        (CAPTION_PT, CAPTION_INSET_PT)
     }
 }
 
@@ -4782,20 +4806,18 @@ fn caption_markup(text: &str) -> String {
 /// never ends on a single word ("…the world's fastest / elevators.").
 /// Short captions are left alone.
 fn no_orphan(escaped: &str) -> String {
-    if escaped.split(' ').count() < 4 {
-        return escaped.to_string();
-    }
     match escaped.rsplit_once(' ') {
-        Some((head, tail)) => format!("{head}~{tail}"),
-        None => escaped.to_string(),
+        Some((head, tail)) if escaped.split(' ').count() >= 4 => format!("{head}~{tail}"),
+        _ => escaped.to_string(),
     }
 }
 
-/// `markup` for caption line `text` held to a readable measure
+/// [`caption_markup`] for caption line `text`, held to a readable measure
 /// ([`MAX_PLATE_IN`]) when it would run wider: under a day heading the
 /// plate is as wide as the heading needs, and a long sentence beneath it
 /// would otherwise run the whole width.
-fn measured(text: &str, markup: String) -> String {
+fn measured(text: &str) -> String {
+    let markup = caption_markup(text);
     let room_pt = MAX_PLATE_IN * 72.0;
     if text_width_em(text) * f64::from(CAPTION_PT) > room_pt {
         format!("#box(width: {MAX_PLATE_IN}in)[#align(center)[{markup}]]")
@@ -4840,11 +4862,11 @@ fn plate_typ(
 
 /// Height (pt) of a title page's strip as the burn draws it: the heading
 /// on its own line at `size`, the rest beneath it at caption size.
-fn title_strip_pt<S: AsRef<str>>(lines: &[S], size: u32, inset: u32, page_w: f64) -> f64 {
-    heading_height_pt(lines[0].as_ref(), size, inset, page_w)
+fn title_strip_pt<S: AsRef<str>>(lines: &[S], size: u32, inset: u32, plate_w: f64) -> f64 {
+    heading_height_pt(lines[0].as_ref(), size, inset, plate_w)
         + title_rest_lines(&lines[1..])
             .iter()
-            .map(|l| strip_height_pt(l, CAPTION_PT, 0, page_w.min(MAX_PLATE_IN)))
+            .map(|l| strip_height_pt(l, CAPTION_PT, 0, plate_w.min(MAX_PLATE_IN)))
             .sum::<f64>()
 }
 
@@ -4866,13 +4888,13 @@ fn title_rest_lines<S: AsRef<str>>(rest: &[S]) -> Vec<String> {
 }
 
 /// Height in points of a bottom strip of `text` at `size` pt with `inset`
-/// padding on a `page_w`-inch page: a generous estimate (half an em per
-/// character, wrapping at the page width) so a caption lifted above it
-/// clears it.
-fn strip_height_pt(text: &str, size: u32, inset: u32, page_w: f64) -> f64 {
+/// padding on a plate `plate_w` inches wide: a generous estimate (half an
+/// em per character, wrapping at the plate width) so a caption lifted
+/// above it clears it.
+fn strip_height_pt(text: &str, size: u32, inset: u32, plate_w: f64) -> f64 {
     let (size, inset) = (f64::from(size), f64::from(inset));
     let width_pt = text.chars().count() as f64 * size * 0.55;
-    let lines = (width_pt / (page_w * 72.0 - 2.0 * inset)).ceil().max(1.0);
+    let lines = (width_pt / (plate_w * 72.0 - 2.0 * inset)).ceil().max(1.0);
     lines * size * 1.3 + 2.0 * inset
 }
 
@@ -4896,13 +4918,7 @@ fn cell_caption_typ(
         (page.1 - trim.1 * scale) / 2.0,
     );
     let sh = trim.1 * scale;
-    let x0 = (x * trim.0).max(l);
-    let x1 = ((x + w) * trim.0).min(trim.0 - r);
-    let (x0, cw) = if x1 - x0 >= 0.5 {
-        (x0, x1 - x0)
-    } else {
-        (x * trim.0, w * trim.0)
-    };
+    let (x0, cw) = cell_text_span((x, y, w, h), trim.0, (l, r)).unwrap_or((x * trim.0, w * trim.0));
     format!(
         "#place(top + left, dx: {:.4}in, dy: {:.4}in)[#box(width: {:.4}in, height: {:.4}in)[#place(bottom + center, dy: {:.1}pt)[#block(fill: rgb(18, 20, 26).transparentize(22%), inset: (x: 8pt, y: 6pt), radius: 3pt)[#text(font: {BOOK_SANS}, size: {CELL_PT}pt)[{}]]]]]\n",
         ox + x0 * scale,
@@ -4990,24 +5006,17 @@ fn guide_text(
     covers: (Option<CoverArt>, Option<CoverArt>),
 ) -> String {
     let safe = vendor.safe();
-    let cover_note = covers
-        .0
-        .map(|c| {
+    let note = |file: &str, side: &str, art: Option<CoverArt>| {
+        art.map(|c| {
             format!(
-                "cover.jpg is the front cover: {} (not counted).\n",
+                "{file} is the {side} cover: {} (not counted).\n",
                 c.describe()
             )
         })
-        .unwrap_or_default();
-    let back_note = covers
-        .1
-        .map(|c| {
-            format!(
-                "back-cover.jpg is the back cover: {} (not counted).\n",
-                c.describe()
-            )
-        })
-        .unwrap_or_default();
+        .unwrap_or_default()
+    };
+    let cover_note = note("cover.jpg", "front", covers.0);
+    let back_note = note("back-cover.jpg", "back", covers.1);
     let (tw, th) = preset.trim_px();
     let caption_note = if captions_burned {
         "Captions are burned into the page JPEGs exactly as shown in proof.pdf."
@@ -6752,8 +6761,52 @@ mod tests {
         assert_eq!(no_orphan("Taipei 101"), "Taipei 101");
         // A long line under a day heading is held to a readable measure.
         let long = "Final ice cream pose for Alora. She always wanted a photo whenever we saw an ice cream sign and more.";
-        assert!(measured(long, "x".into()).starts_with("#box(width: 7.5in)"));
-        assert_eq!(measured("Tokyo", "x".into()), "x");
+        assert!(measured(long).starts_with("#box(width: 7.5in)"));
+        assert_eq!(measured("Tokyo"), caption_markup("Tokyo"));
+    }
+
+    #[test]
+    fn trim_sides_cover_only_the_edges_off_the_page() {
+        let a = TRIM_ALLOW_PX;
+        assert_eq!(trim_sides(true, false, false, true), (a, 0, 0, a));
+        assert_eq!(trim_sides(false, false, false, false), NO_TRIM);
+    }
+
+    #[test]
+    fn a_cell_caption_wraps_inside_the_side_safe_lines() {
+        // A half-page cell at the binding edge of an odd page loses the
+        // gutter on the left.
+        let (x0, w) = cell_text_span((0.0, 0.0, 0.5, 0.5), 12.0, (0.9, 0.75)).unwrap();
+        assert!((x0 - 0.9).abs() < 1e-9 && (w - 5.1).abs() < 1e-9);
+        // A sliver of a cell outside the safe lines leaves no span.
+        assert_eq!(
+            cell_text_span((0.97, 0.0, 0.03, 0.5), 12.0, (0.9, 0.75)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_strip_and_the_burned_plate_share_one_height() {
+        let safe = BookVendor::Generic.safe();
+        let (w_in, h_in) = BookPreset::P1.trim_inches();
+        let th = BookPreset::P1.trim_px().1;
+        for (lines, title) in [
+            (vec!["Taipei 101".to_string()], false),
+            (vec!["Day 3 · Mon, Oct 5 — Taipei 101".to_string()], true),
+            (
+                vec![
+                    "Day 3 · Mon, Oct 5".to_string(),
+                    "We rode up.".to_string(),
+                    "Taipei 101".to_string(),
+                ],
+                true,
+            ),
+        ] {
+            let pt = plate_height_pt(&lines, title, safe, w_in);
+            assert!(pt > safe.edge_in * 72.0);
+            let px = strip_px(&lines, title, BookPreset::P1, safe, th);
+            assert_eq!(px, (pt / (h_in * 72.0) * f64::from(th)).round() as u32);
+        }
     }
 
     #[test]
