@@ -8,13 +8,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// Family name of the bundled serif.
-pub const SERIF: &str = "Source Serif 4";
-/// Family name of the bundled sans.
+/// Family name of the bundled sans, as libass's `force_style` names it.
 pub const SANS: &str = "Source Sans 3";
 
 /// The bundled font files, by the name each is written under.
-const FILES: [(&str, &[u8]); 5] = [
+const FILES: [(&str, &[u8]); 6] = [
     (
         "SourceSerif4-Regular.ttf",
         include_bytes!("../../../../resources/fonts/SourceSerif4-Regular.ttf"),
@@ -26,6 +24,10 @@ const FILES: [(&str, &[u8]); 5] = [
     (
         "SourceSerif4-Semibold.ttf",
         include_bytes!("../../../../resources/fonts/SourceSerif4-Semibold.ttf"),
+    ),
+    (
+        "SourceSerif4-SemiboldIt.ttf",
+        include_bytes!("../../../../resources/fonts/SourceSerif4-SemiboldIt.ttf"),
     ),
     (
         "SourceSans3-Regular.ttf",
@@ -51,7 +53,8 @@ pub fn dir() -> Option<&'static Path> {
         std::fs::create_dir_all(&dir).ok()?;
         for (name, bytes) in FILES {
             let path = dir.join(name);
-            let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
+            let fresh = std::fs::metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64);
             if !fresh {
                 // Write beside, then rename: another export may be reading.
                 let tmp = dir.join(format!("{name}.{}", std::process::id()));
@@ -62,14 +65,25 @@ pub fn dir() -> Option<&'static Path> {
                     .create_new(true)
                     .open(&tmp)
                     .ok()?;
-                std::io::Write::write_all(&mut f, bytes).ok()?;
+                let written = std::io::Write::write_all(&mut f, bytes);
                 drop(f);
-                std::fs::rename(&tmp, &path).ok()?;
+                if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return None;
+                }
             }
         }
         Some(dir)
     })
     .as_deref()
+}
+
+/// Typst arguments that search the bundled fonts before the system's
+/// (none when [`dir`] is unavailable).
+pub fn typst_args() -> Vec<std::ffi::OsString> {
+    dir()
+        .map(|d| vec!["--font-path".into(), d.into()])
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -82,5 +96,14 @@ mod tests {
         for (name, bytes) in FILES {
             assert_eq!(std::fs::read(d.join(name)).unwrap(), bytes, "{name}");
         }
+    }
+
+    #[test]
+    fn typst_args_point_at_the_font_dir() {
+        let d = dir().expect("font dir");
+        assert_eq!(
+            typst_args(),
+            vec!["--font-path".into(), d.as_os_str().to_owned()]
+        );
     }
 }

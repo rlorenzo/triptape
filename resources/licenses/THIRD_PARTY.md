@@ -44,7 +44,7 @@ under the SIL Open Font License 1.1; the font files and their licences are in
 
 ## Source Serif 4 (SIL Open Font License 1.1)
 
-Regular, Italic and Semibold. Copyright 2014–2023 Adobe
+Regular, Italic, Semibold and Semibold Italic. Copyright 2014–2023 Adobe
 (<http://www.adobe.com/>), with Reserved Font Name "Source". Licence:
 `resources/fonts/OFL-SourceSerif4.md`. Source:
 <https://github.com/adobe-fonts/source-serif>.

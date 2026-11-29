@@ -26,13 +26,6 @@ pub fn typst_available(typst_bin: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Typst arguments that search `font_dir` (if any) before system fonts.
-pub fn font_path_args(font_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
-    font_dir
-        .map(|d| vec!["--font-path".into(), d.into()])
-        .unwrap_or_default()
-}
-
 /// Compile a Typst document string to a PNG at `ppi` (72 makes 1pt == 1px),
 /// with the bundled fonts ([`crate::fonts`]) searched before the system's.
 /// Writes a sibling `.typ` next to `out_png` (removed on success).
@@ -46,7 +39,7 @@ pub fn render_text_png(
     std::fs::write(&typ, doc).map_err(|e| crate::MediaError::Io(e.to_string()))?;
     let mut cmd = Command::new(typst_bin);
     cmd.args(["compile", "--format", "png", "--ppi", &ppi.to_string()]);
-    cmd.args(font_path_args(crate::fonts::dir()));
+    cmd.args(crate::fonts::typst_args());
     let out = triptape_core::process::output(cmd.arg(&typ).arg(out_png))
         .map_err(|e| crate::MediaError::Io(format!("spawn {typst_bin}: {e}")))?;
     if !out.status.success() {

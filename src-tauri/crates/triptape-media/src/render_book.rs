@@ -3951,11 +3951,6 @@ fn typst_text_png(
 /// lacks only adds a warning.
 const BOOK_SERIF: &str = r#""Source Serif 4""#;
 
-/// Typst arguments that add the bundled book fonts.
-fn font_args() -> Vec<std::ffi::OsString> {
-    crate::titlecard::font_path_args(crate::fonts::dir())
-}
-
 /// The sans for datelines and grid captions, with the same fallback.
 const BOOK_SANS: &str = r#""Source Sans 3""#;
 
@@ -4490,7 +4485,7 @@ fn write_typst_and_compile(
                 &typ_path.to_string_lossy(),
                 &pdf.to_string_lossy(),
             ])
-            .args(font_args()),
+            .args(crate::fonts::typst_args()),
     )
     .map_err(|e| crate::MediaError::Io(format!("spawn {}: {e}", opts.typst_bin)))?;
     if !st.status.success() {
@@ -4534,7 +4529,7 @@ fn burn_captions(
                     "--pages",
                     &pages,
                 ])
-                .args(font_args()),
+                .args(crate::fonts::typst_args()),
         )
         .map_err(|e| crate::MediaError::Io(format!("spawn {}: {e}", opts.typst_bin)))?;
         if !st.status.success() {
