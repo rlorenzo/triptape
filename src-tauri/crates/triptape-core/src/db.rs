@@ -1079,6 +1079,17 @@ impl Db {
             return Ok(None);
         };
         let edits = self.get_plan_edits(&project_id)?;
+        // Every command that renders or edits loads the plan here, so one
+        // warning covers them all: a newer build's choices are kept on save
+        // but have no effect in this one.
+        let unknown = edits.unknown_fields();
+        if !unknown.is_empty() {
+            eprintln!(
+                "warning: this triptape build doesn't know the saved edits {}; \
+                 they are kept but ignored. Use a newer build.",
+                unknown.join(", ")
+            );
+        }
         let assets = self.list_assets(&project_id)?;
         let relabelled = itinerary.map(|i| crate::itinerary::apply_itinerary(&base, &assets, i));
         let source = relabelled.as_ref().unwrap_or(&base);
