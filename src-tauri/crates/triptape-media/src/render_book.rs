@@ -4490,7 +4490,7 @@ fn write_typst_and_compile(
                 // one three-line block.
                 let rest = title_rest_lines(&clean[1..])
                     .iter()
-                    .map(|l| caption_markup(l))
+                    .map(|l| measured(l, caption_markup(l)))
                     .collect::<Vec<_>>()
                     .join(" \\ ");
                 strip_pt = title_strip_pt(&clean, size, inset, plate_w);
@@ -4499,9 +4499,12 @@ fn write_typst_and_compile(
                 strip_pt = heading_height_pt(clean[0], size, inset, plate_w);
                 heading_markup(clean[0], size)
             } else {
-                let text = clean.join(" · ");
-                strip_pt = strip_height_pt(&text, size, inset, plate_w);
-                caption_markup(&text)
+                strip_pt = lines_height_pt(&clean, size, inset, plate_w);
+                title_rest_lines(&clean)
+                    .iter()
+                    .map(|l| caption_markup(l))
+                    .collect::<Vec<_>>()
+                    .join(" \\ ")
             };
             strip_pt += safe.edge_in * 72.0;
             typ.push_str(&plate_typ(
@@ -4700,7 +4703,7 @@ fn strip_px(lines: &[String], title: bool, preset: BookPreset, safe: SafeZone, t
     } else if title {
         heading_height_pt(&lines[0], size, inset, plate_w)
     } else {
-        strip_height_pt(&lines.join(" · "), size, inset, plate_w)
+        lines_height_pt(lines, size, inset, plate_w)
     } + safe.edge_in * 72.0;
     (pt / (h_in * 72.0) * f64::from(th)).round() as u32
 }
@@ -4755,19 +4758,60 @@ fn heading_height_pt(text: &str, size: u32, inset: u32, plate_w: f64) -> f64 {
 /// datelines ("Day 7 · Fri, Oct 9") in the smaller sans, so the record of
 /// when reads apart from what was said.
 fn caption_markup(text: &str) -> String {
-    text.split(" \u{b7} ")
-        .map(|seg| {
+    let segs: Vec<&str> = text.split(" \u{b7} ").collect();
+    let last = segs.len() - 1;
+    segs.iter()
+        .enumerate()
+        .map(|(i, seg)| {
             if is_dateline(seg) {
                 format!(
                     "#text(font: {BOOK_SANS}, size: {DATELINE_PT}pt, tracking: 0.04em)[{}]",
                     typ_escape(seg)
                 )
+            } else if i == last {
+                no_orphan(&typ_escape(seg))
             } else {
                 typ_escape(seg)
             }
         })
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// Escaped caption text whose last two words never part: a wrapped line
+/// never ends on a single word ("…the world's fastest / elevators.").
+/// Short captions are left alone.
+fn no_orphan(escaped: &str) -> String {
+    if escaped.split(' ').count() < 4 {
+        return escaped.to_string();
+    }
+    match escaped.rsplit_once(' ') {
+        Some((head, tail)) => format!("{head}~{tail}"),
+        None => escaped.to_string(),
+    }
+}
+
+/// `markup` for caption line `text` held to a readable measure
+/// ([`MAX_PLATE_IN`]) when it would run wider: under a day heading the
+/// plate is as wide as the heading needs, and a long sentence beneath it
+/// would otherwise run the whole width.
+fn measured(text: &str, markup: String) -> String {
+    let room_pt = MAX_PLATE_IN * 72.0;
+    if text_width_em(text) * f64::from(CAPTION_PT) > room_pt {
+        format!("#box(width: {MAX_PLATE_IN}in)[#align(center)[{markup}]]")
+    } else {
+        markup
+    }
+}
+
+/// Height (pt) of a caption plate whose `lines` are set as
+/// [`title_rest_lines`] groups them: each sentence on a line of its own.
+fn lines_height_pt<S: AsRef<str>>(lines: &[S], size: u32, inset: u32, plate_w: f64) -> f64 {
+    title_rest_lines(lines)
+        .iter()
+        .map(|l| strip_height_pt(l, size, 0, plate_w))
+        .sum::<f64>()
+        + 2.0 * f64::from(inset)
 }
 
 /// Typst for a page's caption plate: centred between the side safe lines
@@ -4800,7 +4844,7 @@ fn title_strip_pt<S: AsRef<str>>(lines: &[S], size: u32, inset: u32, page_w: f64
     heading_height_pt(lines[0].as_ref(), size, inset, page_w)
         + title_rest_lines(&lines[1..])
             .iter()
-            .map(|l| strip_height_pt(l, CAPTION_PT, 0, page_w))
+            .map(|l| strip_height_pt(l, CAPTION_PT, 0, page_w.min(MAX_PLATE_IN)))
             .sum::<f64>()
 }
 
@@ -4866,7 +4910,7 @@ fn cell_caption_typ(
         cw * scale,
         h * sh,
         -6.0 - lift_pt,
-        typ_escape(text)
+        no_orphan(&typ_escape(text))
     )
 }
 
@@ -6690,6 +6734,26 @@ mod tests {
         // Half the page wide, it fits.
         let wide = (0.0, 0.6, 0.5, 0.3);
         assert!(cell_caption_lines(wide, text, BookPreset::P1, safe, 1) <= MAX_CELL_LINES);
+    }
+
+    #[test]
+    fn captions_keep_sentences_apart_and_never_end_on_one_word() {
+        // The owner's sentence on its own line, the place beneath it.
+        let lines = ["We met all the characters.", "Pokémon Center Osaka"];
+        assert_eq!(
+            title_rest_lines(&lines),
+            vec!["We met all the characters.", "Pokémon Center Osaka"]
+        );
+        // The last two words of a long caption stay together.
+        assert_eq!(
+            no_orphan("claims the world's fastest elevators."),
+            "claims the world's fastest~elevators."
+        );
+        assert_eq!(no_orphan("Taipei 101"), "Taipei 101");
+        // A long line under a day heading is held to a readable measure.
+        let long = "Final ice cream pose for Alora. She always wanted a photo whenever we saw an ice cream sign and more.";
+        assert!(measured(long, "x".into()).starts_with("#box(width: 7.5in)"));
+        assert_eq!(measured("Tokyo", "x".into()), "x");
     }
 
     #[test]
