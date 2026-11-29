@@ -36,8 +36,9 @@ in `Typst-NOTICE.txt`. Source code: <https://github.com/typst/typst/tree/v0.15.1
 
 # Fonts embedded in TripTape
 
-The photo book sets its titles and captions in two typefaces that are built
-into TripTape, so a book prints the same on every computer. Both are licensed
+The photo book, the film and the reels set their titles, captions and labels
+in two typefaces that are built into TripTape, so they look the same on every
+computer. Both are licensed
 under the SIL Open Font License 1.1; the font files and their licences are in
 `resources/fonts`.
 

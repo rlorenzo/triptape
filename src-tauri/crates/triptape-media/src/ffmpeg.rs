@@ -523,14 +523,22 @@ fn backslash_escape(v: &str, special: &[char]) -> String {
 /// dark outline, bottom-centre and lifted clear of the lower-third. Sizes
 /// are in libass's 288-line default play resolution, so they scale with the
 /// frame height by themselves (1080p: 3.75 px per unit, 4K: 7.5), and the
-/// same style serves every output resolution. Paths with spaces, colons,
+/// same style serves every output resolution. The text is the book's
+/// bundled Source Sans 3, read from `fonts_dir` (see [`crate::fonts`]);
+/// without it libass substitutes a system sans. Paths with spaces, colons,
 /// commas or apostrophes are escaped for both parsing levels.
-pub fn subtitles_filter(srt: &Path) -> String {
-    let style = "FontName=Helvetica,FontSize=11,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=1,Outline=1.2,Shadow=0.5,Alignment=2,MarginV=60";
+pub fn subtitles_filter(srt: &Path, fonts_dir: Option<&Path>) -> String {
+    let style = format!(
+        "FontName={},FontSize=11,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=1,Outline=1.2,Shadow=0.5,Alignment=2,MarginV=60",
+        crate::fonts::SANS
+    );
+    let fonts = fonts_dir
+        .map(|d| format!(":fontsdir={}", escape_filter_value(&path_arg(d))))
+        .unwrap_or_default();
     format!(
-        "subtitles=filename={}:force_style={}",
+        "subtitles=filename={}{fonts}:force_style={}",
         escape_filter_value(&path_arg(srt)),
-        escape_filter_value(style)
+        escape_filter_value(&style)
     )
 }
 
@@ -1597,9 +1605,10 @@ mod tests {
 
     #[test]
     fn subtitles_filter_escapes_awkward_paths() {
-        let f = subtitles_filter(Path::new(
-            "/Movies/Japan to Singapore 2026/it's: a,b[1].srt",
-        ));
+        let f = subtitles_filter(
+            Path::new("/Movies/Japan to Singapore 2026/it's: a,b[1].srt"),
+            None,
+        );
         assert!(
             f.starts_with(
                 r"subtitles=filename=/Movies/Japan to Singapore 2026/it\\\'s\\: a\,b\[1\].srt:force_style="
@@ -1607,7 +1616,15 @@ mod tests {
             "{f}"
         );
         // Style commas are escaped for the filtergraph level.
-        assert!(f.contains(r"FontName=Helvetica\,FontSize=11"), "{f}");
+        assert!(f.contains(r"FontName=Source Sans 3\,FontSize=11"), "{f}");
+        // The fonts directory is escaped the same way as the file name.
+        let f = subtitles_filter(Path::new("/a.srt"), Some(Path::new("/Caches/it's: fonts")));
+        assert!(
+            f.starts_with(
+                r"subtitles=filename=/a.srt:fontsdir=/Caches/it\\\'s\\: fonts:force_style="
+            ),
+            "{f}"
+        );
     }
 
     /// Burn an SRT through an awkward path with a libass ffmpeg and check
@@ -1674,7 +1691,7 @@ mod tests {
             out.stdout
         };
         let bright = |px: &[u8]| px.iter().filter(|&&p| p > 128).count();
-        let burned = run(&subtitles_filter(&srt));
+        let burned = run(&subtitles_filter(&srt, crate::fonts::dir()));
         assert_eq!(burned.len(), 1920 * 1080);
         assert!(bright(&burned) > 500, "text pixels expected");
         // Text sits in the bottom half, above the lower-third band.

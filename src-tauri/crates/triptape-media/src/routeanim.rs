@@ -634,7 +634,7 @@ pub(crate) fn label_doc(text: &str) -> String {
 pub(crate) fn label_doc_sized(text: &str, size_pt: f64) -> String {
     format!(
         r##"#set page(width: auto, height: auto, margin: 0pt, fill: none)
-#set text(font: {fonts}, fill: white, size: {size}pt, weight: "bold")
+#set text(font: {fonts}, fill: white, size: {size}pt, weight: "semibold")
 #box(fill: rgb(13, 20, 32, 225), inset: (x: {ix}pt, y: {iy}pt), radius: {r}pt, stroke: 1.5pt + rgb("#f5b242"), "{text}")"##,
         fonts = crate::titlecard::FONT_STACK,
         size = size_pt,

@@ -1859,8 +1859,8 @@ pub fn render_hero_video(
         let _ = std::fs::remove_file(&srt_path);
         None
     };
-    let burn_srt =
-        (srt_count > 0 && caps.can_burn_captions()).then(|| ffmpeg::subtitles_filter(&srt_path));
+    let burn_srt = (srt_count > 0 && caps.can_burn_captions())
+        .then(|| ffmpeg::subtitles_filter(&srt_path, crate::fonts::dir()));
     progress.check_cancelled()?;
     let label = "assembling film (transitions, music, captions, encode)";
     progress.step("video", label, Some(0.0));

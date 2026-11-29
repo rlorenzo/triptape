@@ -31,8 +31,9 @@ use triptape_core::journey::{Hop, Journey, JourneyLeg, HOP_HOLD_SECS, HOP_LEAD_S
 
 /// Height of the frame in design units; widths follow the aspect ratio.
 const DESIGN_H: f64 = 720.0;
-/// Georgia where the system has it; Typst's own serif otherwise.
-const FONT: &str = "Georgia, Libertinus Serif, serif";
+/// The book's bundled serif ([`crate::fonts`]); Georgia or Typst's own
+/// serif should it be unavailable.
+const FONT: &str = "Source Serif 4, Georgia, Libertinus Serif, serif";
 const RED: &str = "#b3241b";
 const RED_RGB: Rgb<u8> = Rgb([0xb3, 0x24, 0x1b]);
 const CREAM_RGB: Rgb<u8> = Rgb([0xf2, 0xe3, 0xbd]);
@@ -305,7 +306,7 @@ fn compass(cx: f64, cy: f64, r: f64) -> String {
          <circle r='{:.1}' fill='none' stroke='#4a2f14' stroke-width='1' stroke-dasharray='2 4'/>\
          {}{}\
          <circle r='{:.1}' fill='#f2e3bd' stroke='#4a2f14'/>\
-         <text y='{:.1}' text-anchor='middle' font-family='{FONT}' font-weight='bold' font-size='{:.1}' fill='#3b2410'>N</text></g>",
+         <text y='{:.1}' text-anchor='middle' font-family='{FONT}' font-weight='600' font-size='{:.1}' fill='#3b2410'>N</text></g>",
         r * 0.86,
         star(r * 0.95, r * 0.25, 45.0, "#c9a66b"),
         star(r * 1.15, r * 0.22, 0.0, "#7a4a22"),
@@ -331,7 +332,7 @@ fn plaque_svg(text: &str, size: f64) -> String {
         "<rect x='{:.1}' y='{:.1}' width='{w:.1}' height='{h:.1}' rx='{:.1}' fill='#2a1604' opacity='.35'/>\
          <rect width='{w:.1}' height='{h:.1}' rx='{:.1}' fill='#f4e6bf' stroke='#4a2f14' stroke-width='{:.1}'/>\
          <rect x='{:.1}' y='{:.1}' width='{:.1}' height='{:.1}' rx='{:.1}' fill='none' stroke='#8a6a3a' stroke-width='{:.1}'/>\
-         <text x='{:.1}' y='{:.1}' text-anchor='middle' font-family='{FONT}' font-style='italic' font-weight='bold' font-size='{size}' fill='#3b2410'>{}</text>",
+         <text x='{:.1}' y='{:.1}' text-anchor='middle' font-family='{FONT}' font-style='italic' font-weight='600' font-size='{size}' fill='#3b2410'>{}</text>",
         3.0 * s,
         4.0 * s,
         7.0 * s,
