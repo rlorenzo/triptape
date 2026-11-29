@@ -36,8 +36,11 @@ cargo run -p triptape-media --bin triptape -- export --db trip.db --out ~/Movies
 # The film opens on its first shot and ends on the route recap; --opening-map
 # also shows the route map right after the title.
 cargo run -p triptape-media --bin triptape -- export --db trip.db --out ~/Movies/TripTape/trip --opening-map
-# Bigger photo book (24–400 pages; default 60 for P1, 80 for P2):
-cargo run -p triptape-media --bin triptape -- export --db trip.db --out ~/Movies/TripTape/trip --only book --pages 111
+# Bigger photo book (24–400 pages; default 60 for P1, 80 for P2). --vendor
+# shutterfly|snapfish|mixbook keeps captions and covers clear of what that
+# service trims and caps the pages it binds (Shutterfly 111, Snapfish 150);
+# the default, generic, uses the widest margins.
+cargo run -p triptape-media --bin triptape -- export --db trip.db --out ~/Movies/TripTape/trip --only book --vendor shutterfly --pages 111
 # Copy the trip's best 800 photos (with their Live Photo motion) into a new folder.
 # Captioned photos come first; a shot that repeats a scene is skipped unless
 # different people are in it. Add --stills-only to leave the motion out.

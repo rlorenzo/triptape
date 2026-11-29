@@ -1255,6 +1255,7 @@ fn export_blocking(
     let opts = triptape_media::export::ExportOptions {
         preset: choices.book_preset,
         book_max_pages: choices.book_pages,
+        book_vendor: triptape_media::render_book::BookVendor::Generic,
         trip_name,
         title_dates: None,
         typst_bin: tools().typst.bin.clone(),

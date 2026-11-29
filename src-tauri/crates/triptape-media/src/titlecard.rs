@@ -32,15 +32,31 @@ pub fn render_text_png(
     out_png: &Path,
     ppi: u32,
 ) -> Result<(), crate::MediaError> {
+    render_text_png_with_fonts(typst_bin, doc, out_png, ppi, None)
+}
+
+/// Typst arguments that search `font_dir` (if any) before system fonts.
+pub fn font_path_args(font_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
+    font_dir
+        .map(|d| vec!["--font-path".into(), d.into()])
+        .unwrap_or_default()
+}
+
+/// [`render_text_png`] with an extra font directory searched first.
+pub fn render_text_png_with_fonts(
+    typst_bin: &str,
+    doc: &str,
+    out_png: &Path,
+    ppi: u32,
+    font_dir: Option<&Path>,
+) -> Result<(), crate::MediaError> {
     let typ = out_png.with_extension("typ");
     std::fs::write(&typ, doc).map_err(|e| crate::MediaError::Io(e.to_string()))?;
-    let out = triptape_core::process::output(
-        Command::new(typst_bin)
-            .args(["compile", "--format", "png", "--ppi", &ppi.to_string()])
-            .arg(&typ)
-            .arg(out_png),
-    )
-    .map_err(|e| crate::MediaError::Io(format!("spawn {typst_bin}: {e}")))?;
+    let mut cmd = Command::new(typst_bin);
+    cmd.args(["compile", "--format", "png", "--ppi", &ppi.to_string()]);
+    cmd.args(font_path_args(font_dir));
+    let out = triptape_core::process::output(cmd.arg(&typ).arg(out_png))
+        .map_err(|e| crate::MediaError::Io(format!("spawn {typst_bin}: {e}")))?;
     if !out.status.success() {
         let _ = std::fs::remove_file(out_png);
         return Err(crate::MediaError::Ffmpeg(format!(

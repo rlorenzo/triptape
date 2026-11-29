@@ -33,3 +33,24 @@ TripTape source repository.
 Typst is licensed under the Apache License, Version 2.0
 (`Typst-LICENSE-Apache-2.0.txt`). Its notices for third-party components are
 in `Typst-NOTICE.txt`. Source code: <https://github.com/typst/typst/tree/v0.15.1>.
+
+# Fonts embedded in TripTape
+
+The photo book sets its titles and captions in two typefaces that are built
+into TripTape, so a book prints the same on every computer. Both are licensed
+under the SIL Open Font License 1.1; the font files and their licences are in
+`resources/fonts`.
+
+## Source Serif 4 (SIL Open Font License 1.1)
+
+Regular, Italic and Semibold. Copyright 2014–2023 Adobe
+(<http://www.adobe.com/>), with Reserved Font Name "Source". Licence:
+`resources/fonts/OFL-SourceSerif4.md`. Source:
+<https://github.com/adobe-fonts/source-serif>.
+
+## Source Sans 3 (SIL Open Font License 1.1)
+
+Regular and Semibold. Copyright 2010–2024 Adobe (<http://www.adobe.com/>),
+with Reserved Font Name "Source". Licence:
+`resources/fonts/OFL-SourceSans3.md`. Source:
+<https://github.com/adobe-fonts/source-sans>.
