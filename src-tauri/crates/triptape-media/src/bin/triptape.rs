@@ -1790,6 +1790,14 @@ fn edit_cmd(args: &[String]) {
         );
     }
     let mut edits = ep.edits.clone();
+    let unknown = edits.unknown_fields();
+    if !unknown.is_empty() {
+        eprintln!(
+            "warning: this triptape build doesn't know the saved edits {}; \
+             they are kept but ignored. Use a newer build.",
+            unknown.join(", ")
+        );
+    }
     for (assets, verb, set, on) in &ops {
         for asset in assets {
             set(&mut edits, asset.id.clone(), *on);

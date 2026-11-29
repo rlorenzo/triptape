@@ -27,6 +27,7 @@ Plain Homebrew `ffmpeg` lacks libass, drawtext, zscale and vidstab. For real fil
 - `edit` drops the whole call if any one flag is refused (for example `--include` of an asset that is in no plan chapter). Re-check with `--list` after every edit.
 - A clip window lives in two places: `assets.score_json.clip_windows` and the stored plan's hero `rendition.clip`. Change both.
 - Back up `trip.db` before a batch of edits.
+- Run `edit` with a binary built from current main. An older build used to drop edit fields it did not know (a stale `target/release` erased the owner's `--hide-city` choices); it now keeps them and warns, but it still ignores them.
 
 ## Rendering the film: what the iterations taught us
 

@@ -1279,9 +1279,29 @@ pub struct PlanEdits {
     /// Book layout choices (see [`crate::types::BookLayout`]).
     #[serde(default)]
     pub book_layout: crate::types::BookLayout,
+    /// Edit fields this build does not know, written by a newer one: kept
+    /// as they are, so saving with an older binary never drops them. Last,
+    /// so the flattened `collage` takes its own keys first.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl PlanEdits {
+    /// Names of stored fields this build does not know (here and in the
+    /// book layout), for a warning: they are kept but have no effect.
+    pub fn unknown_fields(&self) -> Vec<String> {
+        self.unknown
+            .keys()
+            .cloned()
+            .chain(
+                self.book_layout
+                    .unknown
+                    .keys()
+                    .map(|k| format!("book_layout.{k}")),
+            )
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.excluded.is_empty()
             && self.included.is_empty()
@@ -1298,6 +1318,7 @@ impl PlanEdits {
             && self.book.is_empty()
             && self.closing.is_none()
             && self.book_layout.is_empty()
+            && self.unknown.is_empty()
     }
 
     /// Play a Live Photo's motion in the film, or put it back to the
@@ -2601,6 +2622,49 @@ pub fn check_source_integrity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build that predates an edit field must not drop it on save: an
+    /// older `triptape edit` erased the owner's `hide_city` choices this way.
+    #[test]
+    fn edits_from_a_newer_build_survive_an_older_builds_save() {
+        let stored = r#"{
+            "excluded": ["x"],
+            "solo": ["s"],
+            "joins": [["a", "b"]],
+            "future_edit": {"k": 1},
+            "book_layout": {"whole": ["w"], "future_layout": ["p1", "p2"]}
+        }"#;
+        let mut edits: PlanEdits = serde_json::from_str(stored).unwrap();
+        // Known keys land in their fields, the flattened collage included.
+        assert_eq!(edits.collage.solo, ["s"]);
+        assert_eq!(edits.collage.joins, [("a".to_string(), "b".to_string())]);
+        assert_eq!(
+            edits.unknown_fields(),
+            ["future_edit", "book_layout.future_layout"]
+        );
+        // An unrelated edit, then a save.
+        edits.book_layout.set_still("v".into(), Some(22_500));
+        let saved: serde_json::Value = serde_json::to_value(&edits).unwrap();
+        assert_eq!(saved["future_edit"], serde_json::json!({"k": 1}));
+        assert_eq!(
+            saved["book_layout"]["future_layout"],
+            serde_json::json!(["p1", "p2"])
+        );
+        assert_eq!(saved["book_layout"]["whole"], serde_json::json!(["w"]));
+        assert_eq!(saved["solo"], serde_json::json!(["s"]));
+        let again: PlanEdits = serde_json::from_value(saved).unwrap();
+        assert_eq!(again, edits);
+        assert!(!again.is_empty());
+    }
+
+    #[test]
+    fn unknown_fields_alone_keep_the_edits_non_empty() {
+        let only: PlanEdits =
+            serde_json::from_str(r#"{"book_layout": {"future_layout": ["p"]}}"#).unwrap();
+        assert!(!only.book_layout.is_empty());
+        assert!(!only.is_empty());
+        assert!(PlanEdits::default().unknown_fields().is_empty());
+    }
 
     #[test]
     fn dateline_is_weekday_date_and_clock() {

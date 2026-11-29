@@ -414,6 +414,10 @@ pub struct BookLayout {
     /// Sands · Flower Dome", not "Singapore · Marina Bay Sands · …".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hide_city: Vec<String>,
+    /// Layout choices this build does not know, written by a newer one:
+    /// kept as they are, so an older binary's save never drops them.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl BookLayout {
@@ -446,6 +450,7 @@ impl BookLayout {
             && self.stills.is_empty()
             && self.groups.is_empty()
             && self.after.is_empty()
+            && self.unknown.is_empty()
     }
 
     /// Whether any layout choice names this asset.

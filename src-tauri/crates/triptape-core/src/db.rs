@@ -1242,6 +1242,7 @@ mod tests {
             book: Default::default(),
             closing: Default::default(),
             book_layout: Default::default(),
+            unknown: Default::default(),
         };
         assert!(db.get_plan_edits(&p.id).unwrap().is_empty());
         db.save_plan_edits(&p.id, &edits).unwrap();
