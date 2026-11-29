@@ -1,6 +1,6 @@
 import { derived, writable, type Writable } from "svelte/store";
 import { byTime, dayKey } from "./trip";
-import type { AssetView, BookPresetId, ExportCmd, ExportSummary, ScanSummary } from "./tauri";
+import type { AssetView, BookPresetId, BookVendorId, ExportCmd, ExportSummary, ScanSummary } from "./tauri";
 
 export type Screen = "import" | "library" | "story" | "export" | "settings";
 
@@ -68,6 +68,15 @@ const BOOK_PRESET_KEY = "triptape-book-preset";
 
 /** The Photo Book's shape. Classic Square (P1) unless the owner picked Travel Landscape. */
 export const bookPreset = remembered<BookPresetId>(BOOK_PRESET_KEY, stored(BOOK_PRESET_KEY) === "P2" ? "P2" : "P1");
+
+const BOOK_VENDOR_KEY = "triptape-book-vendor";
+const BOOK_VENDOR_IDS: BookVendorId[] = ["generic", "shutterfly", "snapfish", "mixbook"];
+
+/** The print service the Photo Book is made for. Any service unless the owner picked one. */
+export const bookVendor = remembered<BookVendorId>(
+  BOOK_VENDOR_KEY,
+  BOOK_VENDOR_IDS.find((id) => id === stored(BOOK_VENDOR_KEY)) ?? "generic"
+);
 
 /** Most pages the Photo Book may use. Remembered across launches. */
 export const bookPages = remembered<number>(

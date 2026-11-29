@@ -1,5 +1,5 @@
 import { get } from "svelte/store";
-import { bookPages, bookPreset, exportJob, IDLE_EXPORT, liveCollages, project, savedExportFolder, validBookPages, type ExportJobState } from "./store";
+import { bookPages, bookPreset, bookVendor, exportJob, IDLE_EXPORT, liveCollages, project, savedExportFolder, validBookPages, type ExportJobState } from "./store";
 import { exportKeepsake, type ExportCmd, type ExportSummary, type ProgressEvent } from "./tauri";
 
 const key = (projectId: string) => `triptape-export-${projectId}`;
@@ -63,6 +63,7 @@ export async function runExport(cmd: ExportCmd, label: string, projectId: string
     const made = await exportKeepsake(cmd, projectId, {
       bookPages: validBookPages(get(bookPages)) ?? undefined,
       bookPreset: get(bookPreset),
+      bookVendor: get(bookVendor),
       liveCollages: get(liveCollages),
       destination: savedExportFolder(projectId) ?? undefined
     });

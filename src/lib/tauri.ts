@@ -291,6 +291,30 @@ export async function getBookPresets(): Promise<BookPreset[]> {
   return DEMO_BOOK_PRESETS;
 }
 
+export type BookVendorId = "generic" | "shutterfly" | "snapfish" | "mixbook";
+
+/** One print service: the most pages it binds and how far text keeps from its trim. */
+export interface BookVendor {
+  id: BookVendorId;
+  name: string;
+  maxPages: number;
+  /** Inches text keeps from the outer edges. */
+  edgeIn: number;
+}
+
+/** Browser preview: the backend's print services, as `book_vendors()` returns them. */
+export const DEMO_BOOK_VENDORS: BookVendor[] = [
+  { id: "generic", name: "Any print service", maxPages: 400, edgeIn: 0.75 },
+  { id: "shutterfly", name: "Shutterfly", maxPages: 111, edgeIn: 0.75 },
+  { id: "snapfish", name: "Snapfish", maxPages: 150, edgeIn: 0.5 },
+  { id: "mixbook", name: "Mixbook", maxPages: 400, edgeIn: 0.5 }
+];
+
+export async function getBookVendors(): Promise<BookVendor[]> {
+  if (isTauri()) return invoke("get_book_vendors");
+  return DEMO_BOOK_VENDORS;
+}
+
 /**
  * Why keepsakes may come out simpler on this computer: a media tool taken
  * from PATH instead of the bundled copy, or an FFmpeg without captions or
@@ -307,6 +331,8 @@ export interface ExportChoices {
   bookPages?: number;
   /** The book's shape (book and all only); omitted means P1. */
   bookPreset?: BookPresetId;
+  /** The print service the book is made for (book and all only); omitted means any. */
+  bookVendor?: BookVendorId;
   /** Live Photo motion in the film's collages (film and all only; omitted means on). */
   liveCollages?: boolean;
   /** The folder the trip's export folder goes inside; omitted uses the default. */
@@ -320,7 +346,7 @@ export async function exportKeepsake(cmd: ExportCmd, projectId: string, choices:
     return invoke(cmd, {
       projectId,
       destination: choices.destination,
-      ...(withBook ? { bookPages: choices.bookPages, bookPreset: choices.bookPreset } : {}),
+      ...(withBook ? { bookPages: choices.bookPages, bookPreset: choices.bookPreset, bookVendor: choices.bookVendor } : {}),
       ...(withFilm ? { liveCollages: choices.liveCollages } : {})
     });
   }

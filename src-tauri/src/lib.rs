@@ -26,7 +26,7 @@ use triptape_core::process::{ToolSource, Toolchain};
 use triptape_core::scan::{ScannedFile, VIDEO_EXTS};
 use triptape_core::types::{distinct_assets, Asset, AssetKind, Chapter, Plan, PlanEntry};
 use triptape_media::export::Skipped;
-use triptape_media::render_book::{BookPreset, MAX_BOOK_PAGES};
+use triptape_media::render_book::{BookPreset, BookVendor, MAX_BOOK_PAGES};
 
 // Settings screen backend (R4): home on maps, caches, licences, the log.
 pub mod settings;
@@ -726,6 +726,66 @@ pub fn parse_book_preset(id: Option<&str>) -> Result<BookPreset, String> {
         None => Ok(BookPreset::P1),
         Some(id) => BookPreset::from_flag(id).ok_or_else(|| format!("unknown book shape {id:?}")),
     }
+}
+
+/// One print service the book can be made for: its page limit and how far
+/// text stays from the trimmed edge.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookVendorView {
+    /// `generic`, `shutterfly`, `snapfish` or `mixbook`, as the export
+    /// commands take it.
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Most counted pages the service binds in one book.
+    pub max_pages: usize,
+    /// Inches text keeps from the outer edges.
+    pub edge_in: f64,
+}
+
+/// The print services on offer, "any print service" first.
+pub fn book_vendors() -> Vec<BookVendorView> {
+    [
+        (BookVendor::Generic, "generic", "Any print service"),
+        (BookVendor::Shutterfly, "shutterfly", "Shutterfly"),
+        (BookVendor::Snapfish, "snapfish", "Snapfish"),
+        (BookVendor::Mixbook, "mixbook", "Mixbook"),
+    ]
+    .into_iter()
+    .map(|(vendor, id, name)| BookVendorView {
+        id,
+        name,
+        max_pages: vendor.max_pages(),
+        edge_in: vendor.safe().edge_in,
+    })
+    .collect()
+}
+
+/// The print service an export asked for; omitted means any service.
+pub fn parse_book_vendor(id: Option<&str>) -> Result<BookVendor, String> {
+    match id {
+        None => Ok(BookVendor::Generic),
+        Some(id) => {
+            BookVendor::from_flag(id).ok_or_else(|| format!("unknown print service {id:?}"))
+        }
+    }
+}
+
+/// The book's page cap for this shape and service, or why it can't be made.
+pub fn book_page_cap(
+    preset: BookPreset,
+    vendor: BookVendor,
+    requested: Option<usize>,
+) -> Result<usize, String> {
+    let cap = preset.page_cap(requested)?;
+    if cap > vendor.max_pages() {
+        return Err(format!(
+            "{cap} pages is more than {} binds ({} at most)",
+            vendor.name(),
+            vendor.max_pages()
+        ));
+    }
+    Ok(cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -1861,6 +1921,44 @@ mod tests {
         assert!(parse_book_preset(Some("P3")).is_err());
         let json = serde_json::to_value(&presets[0]).unwrap();
         assert_eq!(json["defaultPages"], 60);
+    }
+
+    #[test]
+    fn book_vendors_follow_the_renderer_and_cap_pages() {
+        let vendors = book_vendors();
+        assert_eq!(
+            vendors.iter().map(|v| v.id).collect::<Vec<_>>(),
+            ["generic", "shutterfly", "snapfish", "mixbook"]
+        );
+        for v in &vendors {
+            let vendor = parse_book_vendor(Some(v.id)).unwrap();
+            assert_eq!(v.max_pages, vendor.max_pages());
+            assert_eq!(v.edge_in, vendor.safe().edge_in);
+        }
+        assert_eq!(parse_book_vendor(None).unwrap(), BookVendor::Generic);
+        assert_eq!(
+            parse_book_vendor(Some("Shutterfly")).unwrap(),
+            BookVendor::Shutterfly
+        );
+        assert!(parse_book_vendor(Some("blurb")).is_err());
+        let json = serde_json::to_value(&vendors[1]).unwrap();
+        assert_eq!(json["maxPages"], 111);
+        assert_eq!(json["edgeIn"], 0.75);
+
+        let p1 = BookPreset::P1;
+        assert_eq!(book_page_cap(p1, BookVendor::Shutterfly, None).unwrap(), 60);
+        assert_eq!(
+            book_page_cap(p1, BookVendor::Shutterfly, Some(111)).unwrap(),
+            111
+        );
+        let err = book_page_cap(p1, BookVendor::Shutterfly, Some(112)).unwrap_err();
+        assert!(err.contains("Shutterfly binds (111 at most)"), "{err}");
+        assert!(book_page_cap(p1, BookVendor::Snapfish, Some(151)).is_err());
+        assert_eq!(
+            book_page_cap(p1, BookVendor::Mixbook, Some(400)).unwrap(),
+            400
+        );
+        assert!(book_page_cap(p1, BookVendor::Generic, Some(23)).is_err());
     }
 
     #[test]

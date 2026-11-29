@@ -8,6 +8,7 @@
     BOOK_PAGES_MIN,
     bookPages,
     bookPreset,
+    bookVendor,
     exportJob,
     frameNumbers,
     liveCollages,
@@ -25,7 +26,9 @@
     checkExportFolder,
     dismissInterruptedExport,
     DEMO_BOOK_PRESETS,
+    DEMO_BOOK_VENDORS,
     getBookPresets,
+    getBookVendors,
     getExportEligibility,
     getInterruptedExport,
     getToolNotes,
@@ -36,6 +39,7 @@
     revealExport,
     REELS_DISCLOSURE,
     type BookPreset,
+    type BookVendor,
     type Eligibility,
     type ExportCmd,
     type SourceCheck,
@@ -121,6 +125,12 @@
     .then((p) => (presets = p))
     .catch(() => {});
 
+  // Print services and their page limits, likewise from the backend.
+  let vendors: BookVendor[] = DEMO_BOOK_VENDORS;
+  getBookVendors()
+    .then((v) => (vendors = v))
+    .catch(() => {});
+
   // Media tool warnings (none with the bundled tools).
   let toolNotes: string[] = [];
   getToolNotes()
@@ -128,10 +138,13 @@
     .catch(() => {});
   $: preset = presets.find((p) => p.id === $bookPreset) ?? presets[0];
   $: pagesMin = preset?.minPages ?? BOOK_PAGES_MIN;
-  $: pagesMax = preset?.maxPages ?? BOOK_PAGES_MAX;
+  $: vendor = vendors.find((v) => v.id === $bookVendor) ?? vendors[0];
+  $: pagesMax = Math.min(preset?.maxPages ?? BOOK_PAGES_MAX, vendor?.maxPages ?? BOOK_PAGES_MAX);
 
   // The field holds what was typed; only a valid count reaches the store.
   let pagesInput: number | null = $bookPages;
+  // Before the validity check below, so it sees the clamped count.
+  $: clampPages(pagesMax);
   $: pagesInvalid = validBookPages(pagesInput, pagesMin, pagesMax) === null;
   function commitPages() {
     const n = validBookPages(pagesInput, pagesMin, pagesMax);
@@ -144,6 +157,14 @@
     if (!chosen) return;
     pagesInput = chosen.defaultPages;
     bookPages.set(chosen.defaultPages);
+  }
+
+  // A service that binds fewer pages pulls the count down to its limit.
+  function clampPages(max: number) {
+    if ($bookPages > max) {
+      pagesInput = max;
+      bookPages.set(max);
+    }
   }
 
   // Where the keepsakes go: the folder chosen for this trip, else the usual one.
@@ -534,6 +555,12 @@
             <option value={p.id}>{p.name} in</option>
           {/each}
         </select>
+        <label for="book-vendor">Print service</label>
+        <select id="book-vendor" disabled={busy} bind:value={$bookVendor} aria-describedby="book-pages-hint">
+          {#each vendors as v}
+            <option value={v.id}>{v.name}</option>
+          {/each}
+        </select>
         <label for="book-pages">Most pages in the Photo Book</label>
         <input
           id="book-pages"
@@ -552,8 +579,13 @@
           {#if pagesInvalid}
             Choose a whole number from {pagesMin} to {pagesMax}. Using {$bookPages}.
           {:else}
-            This shape starts at {preset?.defaultPages ?? $bookPages} pages. More pages fit more photos. Check your print service's limit: Shutterfly
-            111, Snapfish 150, Mixbook 400.
+            This shape starts at {preset?.defaultPages ?? $bookPages} pages. More pages fit more photos.
+            {#if vendor && vendor.id !== "generic"}
+              {vendor.name} binds up to {vendor.maxPages} pages. Text stays {vendor.edgeIn} in inside its trim.
+            {:else}
+              Text stays {vendor?.edgeIn ?? 0.75} in from every edge, so any service's trim keeps it. Check your service's page limit: Shutterfly
+              111, Snapfish 150, Mixbook 400.
+            {/if}
           {/if}
         </p>
       </div>
