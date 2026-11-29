@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager, State};
 use triptape_ai_local::local::{LocalModels, ModelPaths};
 use triptape_app::{
-    apply_live_photo_pairing, book_notes, book_page_cap, book_presets, book_vendors,
+    apply_live_photo_pairing, book_notes, book_presets, book_vendors,
     check_sources as check_plan_sources, export_dir_in, export_eligibility, export_sources,
     fill_assets_parallel, find_relinks, finished_film, keep_known_asset_ids, keepsake_scope,
     paginate, parse_book_preset, parse_book_vendor, plain_skip, relink_plan, relinked_asset,
@@ -1145,7 +1145,7 @@ impl ExportChoices {
     fn validate(self) -> Result<ExportPlan, String> {
         let book_preset = parse_book_preset(self.book_preset.as_deref())?;
         let book_vendor = parse_book_vendor(self.book_vendor.as_deref())?;
-        book_page_cap(book_preset, book_vendor, self.book_pages)?;
+        book_vendor.page_cap(book_preset, self.book_pages)?;
         Ok(ExportPlan {
             book_pages: self.book_pages,
             book_preset,

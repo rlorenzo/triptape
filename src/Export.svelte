@@ -139,6 +139,10 @@
   $: preset = presets.find((p) => p.id === $bookPreset) ?? presets[0];
   $: pagesMin = preset?.minPages ?? BOOK_PAGES_MIN;
   $: vendor = vendors.find((v) => v.id === $bookVendor) ?? vendors[0];
+  $: vendorLimits = vendors
+    .filter((v) => v.id !== "generic")
+    .map((v) => `${v.name} ${v.maxPages}`)
+    .join(", ");
   $: pagesMax = Math.min(preset?.maxPages ?? BOOK_PAGES_MAX, vendor?.maxPages ?? BOOK_PAGES_MAX);
 
   // The field holds what was typed; only a valid count reaches the store.
@@ -159,11 +163,16 @@
     bookPages.set(chosen.defaultPages);
   }
 
-  // A service that binds fewer pages pulls the count down to its limit.
+  // A service that binds fewer pages pulls the count down to its limit; one
+  // that binds more makes a typed count that was over the old limit valid, so
+  // it reaches the store too.
   function clampPages(max: number) {
     if ($bookPages > max) {
       pagesInput = max;
       bookPages.set(max);
+    } else if (pagesInput !== $bookPages) {
+      const n = validBookPages(pagesInput, pagesMin, max);
+      if (n !== null) bookPages.set(n);
     }
   }
 
@@ -583,8 +592,7 @@
             {#if vendor && vendor.id !== "generic"}
               {vendor.name} binds up to {vendor.maxPages} pages. Text stays {vendor.edgeIn} in inside its trim.
             {:else}
-              Text stays {vendor?.edgeIn ?? 0.75} in from every edge, so any service's trim keeps it. Check your service's page limit: Shutterfly
-              111, Snapfish 150, Mixbook 400.
+              Text stays {vendor?.edgeIn ?? 0.75} in from every edge, so any service's trim keeps it. Check your service's page limit: {vendorLimits}.
             {/if}
           {/if}
         </p>

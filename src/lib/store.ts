@@ -71,11 +71,12 @@ export const bookPreset = remembered<BookPresetId>(BOOK_PRESET_KEY, stored(BOOK_
 
 const BOOK_VENDOR_KEY = "triptape-book-vendor";
 const BOOK_VENDOR_IDS: BookVendorId[] = ["generic", "shutterfly", "snapfish", "mixbook"];
+const savedVendor = stored(BOOK_VENDOR_KEY);
 
 /** The print service the Photo Book is made for. Any service unless the owner picked one. */
 export const bookVendor = remembered<BookVendorId>(
   BOOK_VENDOR_KEY,
-  BOOK_VENDOR_IDS.find((id) => id === stored(BOOK_VENDOR_KEY)) ?? "generic"
+  BOOK_VENDOR_IDS.find((id) => id === savedVendor) ?? "generic"
 );
 
 /** Most pages the Photo Book may use. Remembered across launches. */

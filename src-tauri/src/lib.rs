@@ -771,23 +771,6 @@ pub fn parse_book_vendor(id: Option<&str>) -> Result<BookVendor, String> {
     }
 }
 
-/// The book's page cap for this shape and service, or why it can't be made.
-pub fn book_page_cap(
-    preset: BookPreset,
-    vendor: BookVendor,
-    requested: Option<usize>,
-) -> Result<usize, String> {
-    let cap = preset.page_cap(requested)?;
-    if cap > vendor.max_pages() {
-        return Err(format!(
-            "{cap} pages is more than {} binds ({} at most)",
-            vendor.name(),
-            vendor.max_pages()
-        ));
-    }
-    Ok(cap)
-}
-
 // ---------------------------------------------------------------------------
 // Source integrity before a render (PLAN.md Sec 8): which originals are
 // missing or changed, and Relink for the missing ones.
@@ -1946,19 +1929,13 @@ mod tests {
         assert_eq!(json["edgeIn"], 0.75);
 
         let p1 = BookPreset::P1;
-        assert_eq!(book_page_cap(p1, BookVendor::Shutterfly, None).unwrap(), 60);
-        assert_eq!(
-            book_page_cap(p1, BookVendor::Shutterfly, Some(111)).unwrap(),
-            111
-        );
-        let err = book_page_cap(p1, BookVendor::Shutterfly, Some(112)).unwrap_err();
+        assert_eq!(BookVendor::Shutterfly.page_cap(p1, None).unwrap(), 60);
+        assert_eq!(BookVendor::Shutterfly.page_cap(p1, Some(111)).unwrap(), 111);
+        let err = BookVendor::Shutterfly.page_cap(p1, Some(112)).unwrap_err();
         assert!(err.contains("Shutterfly binds (111 at most)"), "{err}");
-        assert!(book_page_cap(p1, BookVendor::Snapfish, Some(151)).is_err());
-        assert_eq!(
-            book_page_cap(p1, BookVendor::Mixbook, Some(400)).unwrap(),
-            400
-        );
-        assert!(book_page_cap(p1, BookVendor::Generic, Some(23)).is_err());
+        assert!(BookVendor::Snapfish.page_cap(p1, Some(151)).is_err());
+        assert_eq!(BookVendor::Mixbook.page_cap(p1, Some(400)).unwrap(), 400);
+        assert!(BookVendor::Generic.page_cap(p1, Some(23)).is_err());
     }
 
     #[test]
