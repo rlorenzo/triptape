@@ -3938,92 +3938,18 @@ fn typst_text_png(
         typ_escape(title),
         typ_escape(sub)
     );
-    let fonts = book_font_dir();
-    crate::titlecard::render_text_png_with_fonts(
-        typst_bin,
-        &doc,
-        scratch_png,
-        200,
-        fonts.as_deref(),
-    )
-    .ok()?;
+    crate::titlecard::render_text_png(typst_bin, &doc, scratch_png, 200).ok()?;
     let img = image::open(scratch_png).ok();
     let _ = std::fs::remove_file(scratch_png);
     img
 }
 
 /// The serif for every title, the owner's captions and the cover: Source
-/// Serif 4, bundled ([`BOOK_FONT_FILES`]) so the book prints the same on
+/// Serif 4, bundled ([`crate::fonts`]) so the book prints the same on
 /// any machine. Typst falls back to the system's fonts for what Source
 /// lacks (Japanese names), so none are named here: naming one a system
 /// lacks only adds a warning.
 const BOOK_SERIF: &str = r#""Source Serif 4""#;
-
-/// The book's bundled fonts (SIL Open Font License; see
-/// `resources/fonts`), written once to a cache directory Typst reads with
-/// `--font-path`.
-const BOOK_FONT_FILES: [(&str, &[u8]); 5] = [
-    (
-        "SourceSerif4-Regular.ttf",
-        include_bytes!("../../../../resources/fonts/SourceSerif4-Regular.ttf"),
-    ),
-    (
-        "SourceSerif4-It.ttf",
-        include_bytes!("../../../../resources/fonts/SourceSerif4-It.ttf"),
-    ),
-    (
-        "SourceSerif4-Semibold.ttf",
-        include_bytes!("../../../../resources/fonts/SourceSerif4-Semibold.ttf"),
-    ),
-    (
-        "SourceSans3-Regular.ttf",
-        include_bytes!("../../../../resources/fonts/SourceSans3-Regular.ttf"),
-    ),
-    (
-        "SourceSans3-Semibold.ttf",
-        include_bytes!("../../../../resources/fonts/SourceSans3-Semibold.ttf"),
-    ),
-];
-
-/// The directory holding [`BOOK_FONT_FILES`], written on first use;
-/// `None` (Typst then falls back to system fonts) when it cannot be.
-fn book_font_dir() -> Option<PathBuf> {
-    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        // The user's own cache, not a shared temp dir another user could
-        // plant fonts or symlinks in.
-        let dir = dirs::cache_dir()?
-            .join(triptape_core::settings::APP_IDENTIFIER)
-            .join("book-fonts")
-            .join(env!("CARGO_PKG_VERSION"));
-        std::fs::create_dir_all(&dir).ok()?;
-        for (name, bytes) in BOOK_FONT_FILES {
-            let path = dir.join(name);
-            let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
-            if !fresh {
-                // Write beside, then rename: another export may be reading.
-                let tmp = dir.join(format!("{name}.{}", std::process::id()));
-                // A fresh file, never following whatever sits at `tmp`.
-                let _ = std::fs::remove_file(&tmp);
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)
-                    .ok()?;
-                std::io::Write::write_all(&mut f, bytes).ok()?;
-                drop(f);
-                std::fs::rename(&tmp, &path).ok()?;
-            }
-        }
-        Some(dir)
-    })
-    .clone()
-}
-
-/// Typst arguments that add the bundled book fonts.
-fn font_args() -> Vec<std::ffi::OsString> {
-    crate::titlecard::font_path_args(book_font_dir().as_deref())
-}
 
 /// The sans for datelines and grid captions, with the same fallback.
 const BOOK_SANS: &str = r#""Source Sans 3""#;
@@ -4559,7 +4485,7 @@ fn write_typst_and_compile(
                 &typ_path.to_string_lossy(),
                 &pdf.to_string_lossy(),
             ])
-            .args(font_args()),
+            .args(crate::fonts::typst_args()),
     )
     .map_err(|e| crate::MediaError::Io(format!("spawn {}: {e}", opts.typst_bin)))?;
     if !st.status.success() {
@@ -4603,7 +4529,7 @@ fn burn_captions(
                     "--pages",
                     &pages,
                 ])
-                .args(font_args()),
+                .args(crate::fonts::typst_args()),
         )
         .map_err(|e| crate::MediaError::Io(format!("spawn {}: {e}", opts.typst_bin)))?;
         if !st.status.success() {

@@ -3,6 +3,7 @@
 pub mod clip_analysis;
 pub mod export;
 pub mod ffmpeg;
+pub mod fonts;
 pub mod map;
 pub mod music;
 pub mod parchment;

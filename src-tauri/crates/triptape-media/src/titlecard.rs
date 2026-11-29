@@ -1,7 +1,8 @@
 //! Title card PNG (Typst text when available, styled-solid fallback).
 //!
 //! Location/time context is rendered as pixels via Typst (`typst compile
-//! --format png --ppi 72`, DejaVu/Helvetica stack): a full-frame title card
+//! --format png --ppi 72`, the bundled Source Sans 3 / Source Serif 4 the
+//! book uses; see [`crate::fonts`]): a full-frame title card
 //! with the trip name + date range, and 1200x200 lower-thirds (chapter day
 //! and place) overlaid at chapter starts. When Typst is
 //! missing the renderers fall back to the text-free solid card and record a
@@ -12,9 +13,10 @@ use std::path::Path;
 use std::process::Command;
 use triptape_core::types::Chapter;
 
-/// Font stack for Typst text: Helvetica on macOS, DejaVu on Linux.
+/// Font stack for Typst text: the book's bundled sans, then Helvetica
+/// (macOS) or DejaVu (Linux) should the bundled fonts be unavailable.
 /// Unknown families only warn; Typst falls through to the next entry.
-pub const FONT_STACK: &str = r#"("Helvetica", "Helvetica Neue", "DejaVu Sans")"#;
+pub const FONT_STACK: &str = r#"("Source Sans 3", "Helvetica", "Helvetica Neue", "DejaVu Sans")"#;
 
 /// True when `typst_bin` runs (`typst --version` exits 0).
 pub fn typst_available(typst_bin: &str) -> bool {
@@ -24,7 +26,8 @@ pub fn typst_available(typst_bin: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Compile a Typst document string to a PNG at `ppi` (72 makes 1pt == 1px).
+/// Compile a Typst document string to a PNG at `ppi` (72 makes 1pt == 1px),
+/// with the bundled fonts ([`crate::fonts`]) searched before the system's.
 /// Writes a sibling `.typ` next to `out_png` (removed on success).
 pub fn render_text_png(
     typst_bin: &str,
@@ -32,29 +35,11 @@ pub fn render_text_png(
     out_png: &Path,
     ppi: u32,
 ) -> Result<(), crate::MediaError> {
-    render_text_png_with_fonts(typst_bin, doc, out_png, ppi, None)
-}
-
-/// Typst arguments that search `font_dir` (if any) before system fonts.
-pub fn font_path_args(font_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
-    font_dir
-        .map(|d| vec!["--font-path".into(), d.into()])
-        .unwrap_or_default()
-}
-
-/// [`render_text_png`] with an extra font directory searched first.
-pub fn render_text_png_with_fonts(
-    typst_bin: &str,
-    doc: &str,
-    out_png: &Path,
-    ppi: u32,
-    font_dir: Option<&Path>,
-) -> Result<(), crate::MediaError> {
     let typ = out_png.with_extension("typ");
     std::fs::write(&typ, doc).map_err(|e| crate::MediaError::Io(e.to_string()))?;
     let mut cmd = Command::new(typst_bin);
     cmd.args(["compile", "--format", "png", "--ppi", &ppi.to_string()]);
-    cmd.args(font_path_args(font_dir));
+    cmd.args(crate::fonts::typst_args());
     let out = triptape_core::process::output(cmd.arg(&typ).arg(out_png))
         .map_err(|e| crate::MediaError::Io(format!("spawn {typst_bin}: {e}")))?;
     if !out.status.success() {
@@ -76,8 +61,9 @@ pub(crate) fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Serif stack for the parchment map title, matching the map's own labels.
-const MAP_FONT_STACK: &str = r#"("Georgia", "DejaVu Serif")"#;
+/// Serif stack for the parchment map title, matching the map's own labels:
+/// the book's bundled serif, then system serifs as a fallback.
+const MAP_FONT_STACK: &str = r#"("Source Serif 4", "Georgia", "DejaVu Serif")"#;
 
 /// Full-frame 1920x1080 title card: trip name, accent rule, date range.
 /// With `map` (an image file name beside the `.typ`, e.g. the first frame
@@ -97,9 +83,9 @@ pub fn title_card_doc(trip_name: &str, date_range: Option<&str>, map: Option<&st
     };
     format!(
         r#"#set page(width: 1920pt, height: 1080pt, fill: rgb(13, 20, 32), margin: 0pt)
-#set text(font: {fonts}, fill: white)
+#set text(font: {fonts}, fill: white, bottom-edge: "descender")
 #place(center + horizon, stack(dir: ttb, spacing: 22pt,
-  text(size: 96pt, weight: "bold", "{name}"),{dates}
+  text(size: 96pt, weight: "semibold", "{name}"),{dates}
 ))"#,
         fonts = FONT_STACK,
         name = esc(trip_name),
@@ -119,10 +105,10 @@ fn map_title_card_doc(trip_name: &str, date_range: Option<&str>, map: &str) -> S
     };
     format!(
         r##"#set page(width: 1920pt, height: 1080pt, margin: 0pt, background: image("{map}", width: 100%, height: 100%))
-#set text(font: {fonts}, fill: rgb("#3b2410"))
+#set text(font: {fonts}, fill: rgb("#3b2410"), bottom-edge: "descender")
 #place(center + horizon, box(fill: rgb(245, 236, 214, 235), stroke: 4pt + rgb("#3b2410"), radius: 6pt, inset: (x: 80pt, y: 48pt),
   stack(dir: ttb, spacing: 26pt,
-    align(center, text(size: 100pt, weight: "bold", style: "italic", "{name}")),{dates}
+    align(center, text(size: 100pt, weight: "semibold", style: "italic", "{name}")),{dates}
   )))"##,
         map = esc(map),
         fonts = MAP_FONT_STACK,
@@ -142,9 +128,9 @@ pub fn lower_third_doc(top: &str, bottom: Option<&str>) -> String {
     };
     format!(
         r#"#set page(width: 1200pt, height: 200pt, fill: rgb(13, 20, 32), margin: 0pt)
-#set text(font: {fonts}, fill: white)
+#set text(font: {fonts}, fill: white, bottom-edge: "descender")
 #place(left + horizon, dx: 60pt, stack(dir: ttb, spacing: 10pt,
-  text(size: 52pt, weight: "bold", "{top}"),{bottom}
+  text(size: 52pt, weight: "semibold", "{top}"),{bottom}
 ))"#,
         fonts = FONT_STACK,
         top = esc(top),
@@ -175,9 +161,9 @@ pub fn places_card_doc(trip_name: &str, places: &[String], date_range: Option<&s
     };
     format!(
         r##"#set page(width: 1920pt, height: 1080pt, fill: rgb(13, 20, 32), margin: 0pt)
-#set text(font: {fonts}, fill: white)
+#set text(font: {fonts}, fill: white, bottom-edge: "descender")
 #place(center + horizon, stack(dir: ttb, spacing: 26pt,
-  text(size: 72pt, weight: "bold", "The places we went"),
+  text(size: 72pt, weight: "semibold", "The places we went"),
   line(length: 340pt, stroke: 6pt + rgb("#f5b242")),
   context {{
     let items = ({list})
