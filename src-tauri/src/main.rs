@@ -14,12 +14,13 @@ use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager, State};
 use triptape_ai_local::local::{LocalModels, ModelPaths};
 use triptape_app::{
-    apply_live_photo_pairing, book_notes, book_presets, check_sources as check_plan_sources,
-    export_dir_in, export_eligibility, export_sources, fill_assets_parallel, find_relinks,
-    finished_film, keep_known_asset_ids, keepsake_scope, paginate, parse_book_preset, plain_skip,
-    relink_plan, relinked_asset, resolve_export_parent, tool_status, tools, valid_job_kind,
-    AppState, AssetView, BookPresetView, EligibilityView, ExportSummary, JobView, RelinkView,
-    ScanSummary, SourceCheckView, StoryData, StoryEntryView, StoryView, ToolStatusView,
+    apply_live_photo_pairing, book_notes, book_presets, book_vendors,
+    check_sources as check_plan_sources, export_dir_in, export_eligibility, export_sources,
+    fill_assets_parallel, find_relinks, finished_film, keep_known_asset_ids, keepsake_scope,
+    paginate, parse_book_preset, parse_book_vendor, plain_skip, relink_plan, relinked_asset,
+    resolve_export_parent, tool_status, tools, valid_job_kind, AppState, AssetView, BookPresetView,
+    BookVendorView, EligibilityView, ExportSummary, JobView, RelinkView, ScanSummary,
+    SourceCheckView, StoryData, StoryEntryView, StoryView, ToolStatusView,
 };
 use triptape_core::{
     cluster,
@@ -1121,6 +1122,8 @@ struct ExportChoices {
     book_pages: Option<usize>,
     /// `P1` or `P2`; `None` is P1.
     book_preset: Option<String>,
+    /// `generic`, `shutterfly`, `snapfish` or `mixbook`; `None` is generic.
+    book_vendor: Option<String>,
     live_collages: Option<bool>,
     /// Folder picked in the OS dialog; `None` uses the default folder.
     destination: Option<String>,
@@ -1131,6 +1134,7 @@ struct ExportChoices {
 struct ExportPlan {
     book_pages: Option<usize>,
     book_preset: triptape_media::render_book::BookPreset,
+    book_vendor: triptape_media::render_book::BookVendor,
     live_collages: bool,
     /// Folder the trip's own export folder goes inside.
     parent: PathBuf,
@@ -1140,12 +1144,12 @@ impl ExportChoices {
     /// Fail on a bad choice before a job row exists or anything renders.
     fn validate(self) -> Result<ExportPlan, String> {
         let book_preset = parse_book_preset(self.book_preset.as_deref())?;
-        if let Some(n) = self.book_pages {
-            book_preset.page_cap(Some(n))?;
-        }
+        let book_vendor = parse_book_vendor(self.book_vendor.as_deref())?;
+        book_vendor.page_cap(book_preset, self.book_pages)?;
         Ok(ExportPlan {
             book_pages: self.book_pages,
             book_preset,
+            book_vendor,
             live_collages: live_collages_or_default(self.live_collages),
             parent: resolve_export_parent(self.destination.as_deref())?,
         })
@@ -1255,7 +1259,7 @@ fn export_blocking(
     let opts = triptape_media::export::ExportOptions {
         preset: choices.book_preset,
         book_max_pages: choices.book_pages,
-        book_vendor: triptape_media::render_book::BookVendor::Generic,
+        book_vendor: choices.book_vendor,
         trip_name,
         title_dates: None,
         typst_bin: tools().typst.bin.clone(),
@@ -1684,6 +1688,12 @@ async fn get_book_presets() -> Vec<BookPresetView> {
     book_presets()
 }
 
+/// The print services the Export screen offers, with their page limits.
+#[tauri::command]
+async fn get_book_vendors() -> Vec<BookVendorView> {
+    book_vendors()
+}
+
 /// Notes for the Export screen when the media tools will make worse
 /// keepsakes: a tool taken from PATH, or an FFmpeg without libass or vidstab.
 #[tauri::command]
@@ -1695,18 +1705,21 @@ async fn get_tool_status() -> Result<ToolStatusView, String> {
 }
 
 /// `book_pages` caps the book's counted pages; `None` keeps the preset
-/// default. `book_preset` is `P1` (the default) or `P2`.
+/// default. `book_preset` is `P1` (the default) or `P2`; `book_vendor` is
+/// the print service (`generic` when omitted).
 #[tauri::command]
 async fn export_book(
     app: tauri::AppHandle,
     project_id: String,
     book_pages: Option<usize>,
     book_preset: Option<String>,
+    book_vendor: Option<String>,
     destination: Option<String>,
 ) -> Result<ExportSummary, String> {
     let choices = ExportChoices {
         book_pages,
         book_preset,
+        book_vendor,
         destination,
         ..Default::default()
     };
@@ -1720,12 +1733,14 @@ async fn export_all(
     project_id: String,
     book_pages: Option<usize>,
     book_preset: Option<String>,
+    book_vendor: Option<String>,
     live_collages: Option<bool>,
     destination: Option<String>,
 ) -> Result<ExportSummary, String> {
     let choices = ExportChoices {
         book_pages,
         book_preset,
+        book_vendor,
         live_collages,
         destination,
     };
@@ -1805,6 +1820,7 @@ fn main() {
             check_export_folder,
             get_export_eligibility,
             get_book_presets,
+            get_book_vendors,
             get_tool_status,
             check_sources,
             relink_sources,
@@ -1862,6 +1878,10 @@ mod tests {
             triptape_media::render_book::BookPreset::P1
         );
         assert!(plan.live_collages);
+        assert_eq!(
+            plan.book_vendor,
+            triptape_media::render_book::BookVendor::Generic
+        );
         assert_eq!(plan.parent, triptape_app::default_export_parent());
 
         let dir = tempfile::tempdir().unwrap();
@@ -1869,6 +1889,7 @@ mod tests {
             destination: Some(dir.path().to_string_lossy().into_owned()),
             book_pages: Some(111),
             book_preset: Some("P2".into()),
+            book_vendor: Some("shutterfly".into()),
             live_collages: Some(false),
         }
         .validate()
@@ -1891,6 +1912,24 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_pages.validate().is_err());
+        assert_eq!(
+            picked.book_vendor,
+            triptape_media::render_book::BookVendor::Shutterfly
+        );
+        let too_many = ExportChoices {
+            book_pages: Some(112),
+            book_vendor: Some("shutterfly".into()),
+            ..Default::default()
+        };
+        assert!(too_many
+            .validate()
+            .unwrap_err()
+            .contains("Shutterfly binds (111 at most)"));
+        let bad_vendor = ExportChoices {
+            book_vendor: Some("blurb".into()),
+            ..Default::default()
+        };
+        assert!(bad_vendor.validate().is_err());
         let bad_folder = ExportChoices {
             destination: Some("not/absolute".into()),
             ..Default::default()

@@ -136,6 +136,20 @@ impl BookVendor {
         }
     }
 
+    /// The book's page cap for `preset` on this service, or why it can't be
+    /// made: the preset's range first, then the vendor's binding limit.
+    pub fn page_cap(&self, preset: BookPreset, requested: Option<usize>) -> Result<usize, String> {
+        let cap = preset.page_cap(requested)?;
+        if cap > self.max_pages() {
+            return Err(format!(
+                "{cap} pages is more than {} binds ({} at most)",
+                self.name(),
+                self.max_pages()
+            ));
+        }
+        Ok(cap)
+    }
+
     pub fn safe(&self) -> SafeZone {
         match self {
             // Shutterfly asks for about 3/4 in on every edge, and cut
@@ -1568,16 +1582,9 @@ pub fn render_book(
     // 4 photos/page, so sample evenly across story order instead of
     // blocking the export (PLAN Sec 11: preflight blocks, curation selects).
     let cap = opts
-        .preset
-        .page_cap(opts.max_pages)
+        .vendor
+        .page_cap(opts.preset, opts.max_pages)
         .map_err(crate::MediaError::InvalidArg)?;
-    if cap > opts.vendor.max_pages() {
-        return Err(crate::MediaError::InvalidArg(format!(
-            "{cap} pages is more than {} binds ({} at most)",
-            opts.vendor.name(),
-            opts.vendor.max_pages()
-        )));
-    }
     let safe = opts.vendor.safe();
     std::fs::create_dir_all(out_dir).map_err(|e| crate::MediaError::Io(e.to_string()))?;
     let mut fallbacks: Vec<String> = vec![];
