@@ -3824,10 +3824,10 @@ fn typst_text_png(
 
 /// The serif for every title, the owner's captions and the cover: Source
 /// Serif 4, bundled ([`BOOK_FONT_FILES`]) so the book prints the same on
-/// any machine, then Japanese faces macOS and Windows ship for names the
-/// Source fonts lack.
-const BOOK_SERIF: &str =
-    r#"("Source Serif 4", "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP")"#;
+/// any machine. Typst falls back to the system's fonts for what Source
+/// lacks (Japanese names), so none are named here: naming one a system
+/// lacks only adds a warning.
+const BOOK_SERIF: &str = r#""Source Serif 4""#;
 
 /// The book's bundled fonts (SIL Open Font License; see
 /// `resources/fonts`), written once to a cache directory Typst reads with
@@ -3885,9 +3885,8 @@ fn font_args() -> Vec<std::ffi::OsString> {
         .unwrap_or_default()
 }
 
-/// The sans for datelines and grid captions, with the same Japanese
-/// fallbacks.
-const BOOK_SANS: &str = r#"("Source Sans 3", "Hiragino Sans", "Yu Gothic", "Noto Sans CJK JP")"#;
+/// The sans for datelines and grid captions, with the same fallback.
+const BOOK_SANS: &str = r#""Source Sans 3""#;
 
 /// Width / height of a cover tile in the 4×3 mosaic above the title band
 /// (882×981 px on a 12-inch cover): faces are checked against it.
