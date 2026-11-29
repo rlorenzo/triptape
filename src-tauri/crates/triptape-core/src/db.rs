@@ -1081,14 +1081,17 @@ impl Db {
         let edits = self.get_plan_edits(&project_id)?;
         // Every command that renders or edits loads the plan here, so one
         // warning covers them all: a newer build's choices are kept on save
-        // but have no effect in this one.
+        // but have no effect in this one. Stderr reaches the CLI; the app
+        // log reaches the desktop app, which has no terminal.
         let unknown = edits.unknown_fields();
         if !unknown.is_empty() {
-            eprintln!(
-                "warning: this triptape build doesn't know the saved edits {}; \
+            let warning = format!(
+                "this triptape build doesn't know the saved edits {}; \
                  they are kept but ignored. Use a newer build.",
                 unknown.join(", ")
             );
+            eprintln!("warning: {warning}");
+            crate::applog::log("warn", &warning);
         }
         let assets = self.list_assets(&project_id)?;
         let relabelled = itinerary.map(|i| crate::itinerary::apply_itinerary(&base, &assets, i));
