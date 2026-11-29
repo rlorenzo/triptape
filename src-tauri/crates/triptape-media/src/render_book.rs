@@ -1890,22 +1890,44 @@ pub fn render_book(
                 if !page_caps.is_empty() {
                     captions.entry(page_no).or_default().extend(page_caps);
                 }
-                let strip = strip_px(
-                    captions.get(&page_no).map_or(&[][..], Vec::as_slice),
-                    bannered.contains(&page_no),
-                    opts.preset,
-                    safe,
-                    th,
-                );
                 // Grid photos stop above the page's caption strip: a day
-                // banner never lies over a face in the bottom row.
-                let cells = match fp.kind {
-                    PageKind::Grid => sharp_cells(
-                        &slot,
-                        grid_cells(&slot, f64::from(tw), f64::from(th.saturating_sub(strip))),
-                        f64::from(tw) / opts.preset.trim_inches().0,
-                    ),
-                    _ => vec![FULL_PAGE; slot.len()],
+                // banner never lies over a face in the bottom row. A cell
+                // caption too long for its cell joins the strip instead,
+                // which changes the strip, so the layout is redone.
+                let (strip, cells) = loop {
+                    let strip = strip_px(
+                        captions.get(&page_no).map_or(&[][..], Vec::as_slice),
+                        bannered.contains(&page_no),
+                        opts.preset,
+                        safe,
+                        th,
+                    );
+                    let cells = match fp.kind {
+                        PageKind::Grid => sharp_cells(
+                            &slot,
+                            grid_cells(&slot, f64::from(tw), f64::from(th.saturating_sub(strip))),
+                            f64::from(tw) / opts.preset.trim_inches().0,
+                        ),
+                        _ => vec![FULL_PAGE; slot.len()],
+                    };
+                    let (pw, ph) = (f64::from(tw), f64::from(th));
+                    let too_long = cell_texts.iter().position(|(k, text)| {
+                        let (x, y, w, h) = cells[*k];
+                        cell_caption_lines(
+                            (x / pw, y / ph, w / pw, h / ph),
+                            text,
+                            opts.preset,
+                            safe,
+                            page_no,
+                        ) > MAX_CELL_LINES
+                    });
+                    match too_long {
+                        Some(i) => {
+                            let (_, text) = cell_texts.remove(i);
+                            captions.entry(page_no).or_default().push(text);
+                        }
+                        None => break (strip, cells),
+                    }
                 };
                 if fp.kind == PageKind::Grid {
                     // Cell rects as fractions of the page, from the layout
@@ -2914,20 +2936,44 @@ fn solid(w: u32, h: u32, c: Rgb<u8>) -> RgbImage {
 }
 
 /// `p` decoded and cover-fitted into `tw`x`th`, cropped to keep its
-/// faces (with room above for the head) in frame. When they cannot all
-/// fit, the biggest stay and the render notes the photo.
-fn fit_photo(p: &BookPhoto, tw: u32, th: u32, fit: &Fit, fb: &mut Vec<String>) -> RgbImage {
-    fit_photo_focused(p, p.crop_focus, (tw, th), 0.0, true, fit, fb)
-}
-
-/// [`fit_photo`] centred on `focus` (fractions of the photo) when set,
+/// faces (with room above for the head) in frame, centred on `focus`
+/// (fractions of the photo) when set,
 /// else keeping faces above a `reserve` band (see [`face_window_clear`]).
 fn fit_photo_focused(
+    p: &BookPhoto,
+    focus: Option<(f32, f32)>,
+    size: (u32, u32),
+    reserve: f64,
+    whole_if_cut: bool,
+    fit: &Fit,
+    fb: &mut Vec<String>,
+) -> RgbImage {
+    fit_photo_trimmed(p, focus, size, reserve, whole_if_cut, (0, 0, 0, 0), fit, fb)
+}
+
+/// How much a print service may trim off a page edge (in): cuts measured
+/// on uploaded books reached about 0.4 in.
+const TRIM_ALLOW_IN: f64 = 0.4;
+
+/// [`TRIM_ALLOW_IN`] in pixels at 300 dpi.
+const TRIM_ALLOW_PX: u32 = (TRIM_ALLOW_IN * 300.0) as u32;
+
+/// Pixels on each side (left, top, right, bottom) of a cell that run off
+/// the page into what the service may trim.
+type Sides = (u32, u32, u32, u32);
+
+/// [`fit_photo_focused`] for a cell whose `trim` sides run off the page:
+/// faces are framed in the part of the cell the trim cannot reach, and the
+/// photo then carries on into the trimmed band, as far as the photo has
+/// pixels to spare.
+#[allow(clippy::too_many_arguments)]
+fn fit_photo_trimmed(
     p: &BookPhoto,
     focus: Option<(f32, f32)>,
     (tw, th): (u32, u32),
     reserve: f64,
     whole_if_cut: bool,
+    trim: Sides,
     fit: &Fit,
     fb: &mut Vec<String>,
 ) -> RgbImage {
@@ -2944,10 +2990,17 @@ fn fit_photo_focused(
         f64::from(src.height().max(1)),
     );
     let (tw_f, th_f) = (f64::from(tw), f64::from(th));
+    // The part of the cell no trim reaches, where faces are framed.
+    let (l, t, r, b) = trim;
+    let (iw, ih) = (
+        f64::from(tw.saturating_sub(l + r).max(tw / 2).max(1)),
+        f64::from(th.saturating_sub(t + b).max(th / 2).max(1)),
+    );
+    let reserve_in = ((reserve * th_f - f64::from(b)).max(0.0) / ih).clamp(0.0, 1.0);
     let (window, cut) = match focus {
         // The owner's focus wins: they saw what the detector missed.
         Some((fx, fy)) => (
-            focus_window(sw, sh, tw_f, th_f, (f64::from(fx), f64::from(fy))),
+            focus_window(sw, sh, iw, ih, (f64::from(fx), f64::from(fy))),
             false,
         ),
         None => {
@@ -2961,7 +3014,51 @@ fn fit_photo_focused(
                     .clone(),
                 None => vec![],
             };
-            frame_photo(p, (sw, sh), (tw_f, th_f), &faces, reserve)
+            let inner = frame_photo(p, (sw, sh), (iw, ih), &faces, reserve_in);
+            if inner.1 && trim != (0, 0, 0, 0) {
+                // Everyone fits the whole cell but not the part clear of
+                // the trim: near the edge beats left out.
+                let whole_cell = frame_photo(p, (sw, sh), (tw_f, th_f), &faces, reserve);
+                if !whole_cell.1 {
+                    return crop_window(&src, whole_cell.0, tw, th);
+                }
+            }
+            inner
+        }
+    };
+    // Carry the window out over the trimmed sides, shifted back inside the
+    // photo where it runs out; a photo with no pixels to spare is framed
+    // for the whole cell instead.
+    let window = if trim == (0, 0, 0, 0) {
+        window
+    } else {
+        let per = window.2 / iw;
+        let full = (
+            window.0 - f64::from(l) * per,
+            window.1 - f64::from(t) * per,
+            tw_f * per,
+            th_f * per,
+        );
+        if full.2 <= sw + 0.5 && full.3 <= sh + 0.5 {
+            (
+                full.0.clamp(0.0, (sw - full.2).max(0.0)),
+                full.1.clamp(0.0, (sh - full.3).max(0.0)),
+                full.2.min(sw),
+                full.3.min(sh),
+            )
+        } else {
+            match focus {
+                Some((fx, fy)) => focus_window(sw, sh, tw_f, th_f, (f64::from(fx), f64::from(fy))),
+                None => {
+                    let faces = fit
+                        .found
+                        .borrow()
+                        .get(&p.asset_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    frame_photo(p, (sw, sh), (tw_f, th_f), &faces, reserve).0
+                }
+            }
         }
     };
     // Shown whole only when that still fills most of the cell: a 4:3 photo
@@ -3361,7 +3458,19 @@ fn draw_fullbleed(
         );
     }
     save_jpg(
-        &fit_photo_focused(p, p.crop_focus, (tw, th), reserve, true, ff, fb),
+        &fit_photo_trimmed(
+            p,
+            p.crop_focus,
+            (tw, th),
+            reserve,
+            true,
+            {
+                let a = TRIM_ALLOW_PX;
+                (a, a, a, if strip_px > 0 { 0 } else { a })
+            },
+            ff,
+            fb,
+        ),
         out,
     )
 }
@@ -3735,7 +3844,24 @@ fn draw_grid(
         // below it, so the words never cover what the photo shows.
         let bar = bars.get(k).copied().unwrap_or(0).min(h / 2);
         let h = h - bar;
-        let fit = fit_photo(p, w.max(1), h.max(1), ff, fb);
+        // Sides that run off the page keep faces clear of the trim.
+        let a = TRIM_ALLOW_PX;
+        let trim = (
+            if x == 0 { a } else { 0 },
+            if y == 0 { a } else { 0 },
+            if x + w >= tw { a } else { 0 },
+            if y + h >= th { a } else { 0 },
+        );
+        let fit = fit_photo_trimmed(
+            p,
+            p.crop_focus,
+            (w.max(1), h.max(1)),
+            0.0,
+            true,
+            trim,
+            ff,
+            fb,
+        );
         image::imageops::replace(&mut page, &fit, i64::from(x), i64::from(y));
     }
     save_jpg(&page, out)
@@ -4506,23 +4632,40 @@ fn caption_bars(
     page_no: usize,
     th: u32,
 ) -> Vec<u32> {
-    let (w_in, h_in) = preset.trim_inches();
+    let h_in = preset.trim_inches().1;
     let px_per_pt = f64::from(th) / (h_in * 72.0);
-    let (l, r) = safe.sides(page_no);
     let mut bars = vec![0u32; n];
     for (k, rect, text) in cells {
-        let usable_pt = (cell_text_w_in(*rect, w_in, (l, r)) * 72.0 - 12.0).max(36.0);
-        let size = f64::from(CELL_PT);
-        let lines = (text.chars().count() as f64 * size * 0.55 / usable_pt)
-            .ceil()
-            .max(1.0);
-        let box_pt = lines * size * 1.3 + 12.0 + 10.0;
+        let lines = cell_caption_lines(*rect, text, preset, safe, page_no) as f64;
+        let box_pt = lines * f64::from(CELL_PT) * 1.3 + 12.0 + 10.0;
         let lift = cell_lift_pt(*rect, 0.0, safe, h_in);
         if let Some(b) = bars.get_mut(*k) {
             *b = ((box_pt + lift) * px_per_pt).round() as u32;
         }
     }
     bars
+}
+
+/// Most lines a caption may take on its own grid photo; a longer one is
+/// set in the page's caption strip, where it reads as a sentence rather
+/// than a narrow column of words.
+const MAX_CELL_LINES: usize = 3;
+
+/// Lines a cell caption wraps to in `rect` (page fractions) on page
+/// `page_no`: a generous estimate, as [`strip_height_pt`]'s.
+fn cell_caption_lines(
+    rect: Rect,
+    text: &str,
+    preset: BookPreset,
+    safe: SafeZone,
+    page_no: usize,
+) -> usize {
+    let w_in = preset.trim_inches().0;
+    let usable_pt = (cell_text_w_in(rect, w_in, safe.sides(page_no)) * 72.0 - 16.0).max(36.0);
+    let size = f64::from(CELL_PT);
+    (text.chars().count() as f64 * size * 0.55 / usable_pt)
+        .ceil()
+        .max(1.0) as usize
 }
 
 /// How far (pt) a cell caption rises above its cell's bottom so it clears
@@ -6328,7 +6471,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         // A spread's two halves and a cover tile: one detector run.
         for (w, h) in [(40, 20), (40, 20), (10, 10)] {
-            let img = fit_photo(&p, w, h, &fit, &mut fb);
+            let img = fit_photo_focused(&p, p.crop_focus, (w, h), 0.0, true, &fit, &mut fb);
             assert_eq!(img.dimensions(), (w, h));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -6535,6 +6678,18 @@ mod tests {
             let px = strip_px(&lines, false, BookPreset::P1, safe, 3600);
             assert!(px > (safe.edge_in * 300.0) as u32, "{vendor:?}: {px}");
         }
+    }
+
+    #[test]
+    fn a_long_caption_on_a_narrow_cell_needs_more_lines_than_a_cell_holds() {
+        let safe = BookVendor::Generic.safe();
+        let text = "Final ice cream pose for Alora. She always wanted a photo whenever we saw an ice cream sign.";
+        // A narrow cell at the outer edge of an odd page (about 1.1 in).
+        let narrow = (0.91, 0.6, 0.09, 0.15);
+        assert!(cell_caption_lines(narrow, text, BookPreset::P1, safe, 1) > MAX_CELL_LINES);
+        // Half the page wide, it fits.
+        let wide = (0.0, 0.6, 0.5, 0.3);
+        assert!(cell_caption_lines(wide, text, BookPreset::P1, safe, 1) <= MAX_CELL_LINES);
     }
 
     #[test]
