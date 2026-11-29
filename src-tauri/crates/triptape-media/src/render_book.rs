@@ -79,6 +79,111 @@ impl BookPreset {
     }
 }
 
+/// The print service the page JPEGs are made for. Vendors scale a
+/// full-page photo to fill their page plus bleed and then trim it, and none
+/// of the three publishes how much that loses. The safe zones here come
+/// from TripTape books uploaded to Shutterfly and Snapfish, where captions
+/// within 0.15 in of the edge were lost and covers lost about 12%, and from
+/// Shutterfly's stated margin of about 3/4 in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BookVendor {
+    /// Any service: the widest safe zone of the three.
+    #[default]
+    Generic,
+    Shutterfly,
+    Snapfish,
+    Mixbook,
+}
+
+/// Where text and key content may sit on a page, as distances from the
+/// trim edge in inches.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SafeZone {
+    /// Top, bottom and outer edge.
+    pub edge_in: f64,
+    /// The binding side.
+    pub gutter_in: f64,
+    /// Every edge of the front and back cover, which also wraps the board.
+    pub cover_in: f64,
+}
+
+impl BookVendor {
+    pub fn from_flag(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "generic" | "any" => Some(BookVendor::Generic),
+            "shutterfly" => Some(BookVendor::Shutterfly),
+            "snapfish" => Some(BookVendor::Snapfish),
+            "mixbook" => Some(BookVendor::Mixbook),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            BookVendor::Generic => "any print service",
+            BookVendor::Shutterfly => "Shutterfly",
+            BookVendor::Snapfish => "Snapfish",
+            BookVendor::Mixbook => "Mixbook",
+        }
+    }
+
+    /// Most counted pages the vendor binds in one hardcover book.
+    pub fn max_pages(&self) -> usize {
+        match self {
+            BookVendor::Generic | BookVendor::Mixbook => MAX_BOOK_PAGES,
+            BookVendor::Shutterfly => 111,
+            BookVendor::Snapfish => 150,
+        }
+    }
+
+    pub fn safe(&self) -> SafeZone {
+        match self {
+            // Shutterfly asks for about 3/4 in on every edge, and cut
+            // whole captions that sat 0.1 in from the bottom.
+            BookVendor::Generic | BookVendor::Shutterfly => SafeZone {
+                edge_in: 0.75,
+                gutter_in: 0.9,
+                cover_in: 0.9,
+            },
+            // Snapfish lost captions 0.07–0.15 in from the edge.
+            BookVendor::Snapfish | BookVendor::Mixbook => SafeZone {
+                edge_in: 0.5,
+                gutter_in: 0.75,
+                cover_in: 0.9,
+            },
+        }
+    }
+}
+
+impl SafeZone {
+    /// (left, right) safe distances in inches on interior page `page_no`.
+    /// Page 1 faces the inside of the front cover, so it is a right-hand
+    /// page and odd pages bind on the left.
+    pub fn sides(&self, page_no: usize) -> (f64, f64) {
+        if page_no % 2 == 1 {
+            (self.gutter_in, self.edge_in)
+        } else {
+            (self.edge_in, self.gutter_in)
+        }
+    }
+
+    /// Width (in) a caption plate may span on a `page_w`-inch page: the
+    /// room between the safe lines; a caption (not a `title`) no wider
+    /// than a comfortable line.
+    pub fn plate_w(&self, page_w: f64, title: bool) -> f64 {
+        let room = page_w - self.edge_in - self.gutter_in;
+        if title {
+            room
+        } else {
+            room.min(MAX_PLATE_IN)
+        }
+    }
+}
+
+/// Widest a caption line runs (in): about 85 characters of 13 pt serif,
+/// room for three place names on a grid page.
+const MAX_PLATE_IN: f64 = 7.5;
+
 /// Most pages any supported vendor binds (Mixbook's 400-page limit).
 pub const MAX_BOOK_PAGES: usize = 400;
 
@@ -861,6 +966,8 @@ pub fn preflight(
 #[derive(Debug, Clone)]
 pub struct BookOptions {
     pub preset: BookPreset,
+    /// The print service: its safe zone and page limit.
+    pub vendor: BookVendor,
     pub trip_name: String,
     pub typst_bin: String,
     /// FFmpeg used to decode stills the `image` crate cannot read (HEIC).
@@ -1464,6 +1571,14 @@ pub fn render_book(
         .preset
         .page_cap(opts.max_pages)
         .map_err(crate::MediaError::InvalidArg)?;
+    if cap > opts.vendor.max_pages() {
+        return Err(crate::MediaError::InvalidArg(format!(
+            "{cap} pages is more than {} binds ({} at most)",
+            opts.vendor.name(),
+            opts.vendor.max_pages()
+        )));
+    }
+    let safe = opts.vendor.safe();
     std::fs::create_dir_all(out_dir).map_err(|e| crate::MediaError::Io(e.to_string()))?;
     let mut fallbacks: Vec<String> = vec![];
     // Drop photos that cannot reach 200 dpi even in the smallest slot
@@ -1663,23 +1778,28 @@ pub fn render_book(
     let opening: Vec<usize> = order.iter().take(COVER_SKIPS_FIRST).copied().collect();
     let back_cover_jpg = out_dir.join("back-cover.jpg");
     let cover_jpg = out_dir.join("cover.jpg");
+    // Covers are drawn inside the cover safe margin, then framed out to
+    // the full page: the board wrap and trim take only that frame.
+    let (inner, margin) = cover_inner((tw, th), safe);
     let (cover_tiles, cover) = match &opts.front_cover_image {
         // The owner's picture on the front.
         Some(front) => (
             vec![],
-            image_cover(front, (tw, th), &cover_jpg, &mut fallbacks),
+            image_cover(front, inner, &cover_jpg, &mut fallbacks)
+                .and_then(|c| frame_cover(&c, (tw, th), margin, true, &mut fallbacks)),
         ),
         None => {
             let tiles = cover_picks(photos, &opening);
             let cover = draw_cover_collage(
                 photos,
                 &tiles,
-                (tw, th),
+                inner,
                 opts,
                 &fit,
                 &cover_jpg,
                 &mut fallbacks,
-            );
+            )
+            .and_then(|c| frame_cover(&c, (tw, th), margin, false, &mut fallbacks));
             (tiles, cover)
         }
     };
@@ -1697,13 +1817,15 @@ pub fn render_book(
         draw_sights_mosaic(
             &unprinted,
             &sights,
-            (tw, th),
+            inner,
             &fit,
             &back_cover_jpg,
             &mut fallbacks,
         )
+        .and_then(|c| frame_cover(&c, (tw, th), margin, false, &mut fallbacks))
     } else {
-        make_back_cover(opts, (tw, th), &back_cover_jpg, &mut fallbacks)
+        make_back_cover(opts, inner, &back_cover_jpg, &mut fallbacks)
+            .and_then(|c| frame_cover(&c, (tw, th), margin, true, &mut fallbacks))
     };
     let covers = (cover.as_deref(), back_cover.as_deref());
     let mut cursor = 0usize;
@@ -1761,9 +1883,9 @@ pub fn render_book(
                 }
                 // The places of this page's photos, in the order visited:
                 // a label names what the page shows, not the whole day.
-                let page_w = opts.preset.trim_inches().0;
-                let title =
-                    title.map(|t| one_line_heading(places_in_time_order(&t, &slot), &slot, page_w));
+                let plate_w = safe.plate_w(opts.preset.trim_inches().0, true);
+                let title = title
+                    .map(|t| one_line_heading(places_in_time_order(&t, &slot), &slot, plate_w));
                 page_caps = titled(title, page_caps);
                 if !page_caps.is_empty() {
                     captions.entry(page_no).or_default().extend(page_caps);
@@ -1772,6 +1894,7 @@ pub fn render_book(
                     captions.get(&page_no).map_or(&[][..], Vec::as_slice),
                     bannered.contains(&page_no),
                     opts.preset,
+                    safe,
                     th,
                 );
                 // Grid photos stop above the page's caption strip: a day
@@ -1806,12 +1929,19 @@ pub fn render_book(
                     // Caption pages are full-bleed too: the caption burn lays
                     // its strip over the photo's lower edge.
                     PageKind::Hero | PageKind::PhotoCaption => {
-                        draw_fullbleed(slot[0], (tw, th), strip, &out, &fit, &mut fallbacks)?
+                        draw_fullbleed(slot[0], (tw, th), strip, safe, &out, &fit, &mut fallbacks)?
                     }
                     _ => {
                         // The page strip is below the grid: only the cell
                         // captions need bands of their own.
-                        let bars = caption_bars(&pending_cells, slot.len(), opts.preset, th);
+                        let bars = caption_bars(
+                            &pending_cells,
+                            slot.len(),
+                            opts.preset,
+                            safe,
+                            page_no,
+                            th,
+                        );
                         draw_grid(&slot, &cells, (tw, th), &bars, &out, &fit, &mut fallbacks)?;
                         if !pending_cells.is_empty() {
                             cell_captions.insert(
@@ -1874,7 +2004,7 @@ pub fn render_book(
             }
             PageKind::Map => {
                 let card = route_card.unwrap();
-                draw_map_page(card, tw, th, &out)?;
+                draw_map_page(card, tw, th, safe, &out)?;
                 // The owner's own map carries its own title.
                 if opts.front_cover_image.as_deref() != Some(card) {
                     captions
@@ -1898,10 +2028,10 @@ pub fn render_book(
                     &mut last_time,
                 ));
                 let lines = divider_lines(bg, chapters, &mut announced);
-                let strip = strip_px(&lines, true, opts.preset, th);
+                let strip = strip_px(&lines, true, opts.preset, safe, th);
                 // Full brightness: the title sits in the caption strip, which
                 // carries its own dark backing.
-                draw_fullbleed(bg, (tw, th), strip, &out, &fit, &mut fallbacks)?;
+                draw_fullbleed(bg, (tw, th), strip, safe, &out, &fit, &mut fallbacks)?;
                 if !lines.is_empty() {
                     captions.entry(page_no).or_default().extend(lines);
                 }
@@ -1951,7 +2081,10 @@ pub fn render_book(
                         page_no,
                         dpi_verdict(last.width, last.height, closing_w, closing_h),
                     ));
-                    draw_fullbleed(last, (tw, th), 0, &out, &fit, &mut fallbacks)?;
+                    // Faces stay above the closing line's plate.
+                    let end = ["The End".to_string()];
+                    let strip = strip_px(&end, false, opts.preset, safe, th);
+                    draw_fullbleed(last, (tw, th), strip, safe, &out, &fit, &mut fallbacks)?;
                     captions
                         .entry(page_no)
                         .or_default()
@@ -2065,16 +2198,35 @@ pub fn render_book(
         &guide_path,
         guide_text(
             opts.preset,
+            opts.vendor,
             &opts.trip_name,
             counted,
             captions_burned,
-            back_cover.is_some(),
+            (
+                cover.as_ref().map(|_| {
+                    if opts.front_cover_image.is_some() {
+                        CoverArt::OwnerPicture
+                    } else {
+                        CoverArt::Collage
+                    }
+                }),
+                back_cover.as_ref().map(|_| {
+                    if opts.back_cover_image.is_some() {
+                        CoverArt::OwnerPicture
+                    } else if opts.front_cover_image.is_some() {
+                        CoverArt::Sights
+                    } else {
+                        CoverArt::RouteMap
+                    }
+                }),
+            ),
         ),
     )
     .map_err(|e| crate::MediaError::Io(e.to_string()))?;
     let manifest = serde_json::json!({
         "version": 1,
         "preset": opts.preset.name(),
+        "vendor": opts.vendor.name(),
         "trim_px": {"w": tw, "h": th},
         "cover": cover.as_ref().map(|c| c.file_name().unwrap().to_string_lossy().into_owned()),
         "back_cover": back_cover.as_ref().map(|c| c.file_name().unwrap().to_string_lossy().into_owned()),
@@ -2339,8 +2491,8 @@ const MAX_HEADING_PLACES: usize = 4;
 /// those no photo on the page shows (the day's city, named for context)
 /// are dropped first; then the page's last places go until it fits. The
 /// first place always stays.
-fn one_line_heading(heading: String, slot: &[&BookPhoto], page_w: f64) -> String {
-    if !slot.iter().any(|p| p.hide_city) && heading_fits_one_line(&heading, page_w) {
+fn one_line_heading(heading: String, slot: &[&BookPhoto], plate_w: f64) -> String {
+    if !slot.iter().any(|p| p.hide_city) && heading_fits_one_line(&heading, plate_w) {
         return heading;
     }
     let Some((head, places)) = heading.split_once(" — ") else {
@@ -2359,37 +2511,52 @@ fn one_line_heading(heading: String, slot: &[&BookPhoto], page_w: f64) -> String
     // as many as fit ("Independence Palace", the museum named on its own
     // page after).
     let line = |kept: &[&str]| format!("{head} — {}", kept.join(" \u{b7} "));
-    while kept.len() > 1 && !heading_fits_one_line(&line(&kept), page_w) {
+    while kept.len() > 1 && !heading_fits_one_line(&line(&kept), plate_w) {
         kept.pop();
     }
     line(&kept)
 }
 
-/// Whether a day heading fits one line of the banner (24 pt, 14 pt inset).
-fn heading_fits_one_line(text: &str, page_w: f64) -> bool {
-    fits_one_line(text, 24.0, 14.0, page_w)
+/// Whether a day heading fits its plate `plate_w` inches wide
+/// ([`SafeZone::plate_w`]) as the burn sets it ([`heading_markup`]): the
+/// day and date on one line at [`TITLE_PT`], the places on one line at
+/// [`PLACES_PT`] beneath.
+fn heading_fits_one_line(text: &str, plate_w: f64) -> bool {
+    let (day, places) = heading_parts(text);
+    fits_one_line(day, f64::from(TITLE_PT), 14.0, plate_w)
+        && places.is_none_or(|p| fits_one_line(p, f64::from(PLACES_PT), 14.0, plate_w))
 }
 
-/// Whether `text` at `size` pt fits one line of a strip with `inset` pt
-/// of padding each side on a `page_w`-inch page.
-fn fits_one_line(text: &str, size: f64, inset: f64, page_w: f64) -> bool {
-    text_width_em(text) * size <= page_w * 72.0 - 2.0 * inset
+/// A day heading split into its day and date ("Day 7 · Fri, Oct 9") and
+/// the places after the dash, if any.
+fn heading_parts(text: &str) -> (&str, Option<&str>) {
+    match text.split_once(" — ") {
+        Some((day, places)) => (day, Some(places)),
+        None => (text, None),
+    }
+}
+
+/// Whether `text` at `size` pt fits one line of a plate `plate_w` inches
+/// wide with `inset` pt of padding each side.
+fn fits_one_line(text: &str, size: f64, inset: f64, plate_w: f64) -> bool {
+    text_width_em(text) * size <= plate_w * 72.0 - 2.0 * inset
 }
 
 /// Advance widths (thousandths of an em) of printable ASCII, `' '..='~'`,
-/// in Avenir Next as the burn sets it, measured with Typst.
+/// in Source Serif 4 Semibold as the burn sets headings, measured with
+/// Typst (captions, in the regular weight, run a little narrower).
 const ASCII_ADVANCE: [u16; 95] = [
-    250, 328, 405, 556, 580, 833, 704, 260, 300, 300, 444, 666, 260, 320, 260,
-    370, // ' '..='/'
-    580, 580, 580, 580, 580, 580, 580, 580, 580, 580, 300, 300, 666, 666, 666,
-    482, // '0'..='?'
-    800, 700, 636, 720, 757, 592, 562, 779, 718, 260, 492, 628, 510, 886, 764,
-    850, // '@'..='O'
-    580, 843, 599, 564, 570, 710, 623, 972, 649, 602, 572, 300, 370, 300, 666,
-    500, // 'P'..='_'
-    240, 534, 637, 500, 637, 572, 295, 632, 583, 250, 251, 510, 252, 883, 581,
-    611, // '`'..='o'
-    635, 635, 360, 444, 317, 581, 488, 746, 484, 488, 442, 300, 222, 300, 666, // 'p'..='~'
+    224, 316, 398, 545, 520, 883, 720, 207, 357, 357, 435, 537, 300, 325, 300,
+    356, // ' '..='/'
+    520, 520, 520, 520, 520, 520, 520, 520, 520, 520, 300, 300, 537, 537, 537,
+    431, // '0'..='?'
+    861, 669, 639, 627, 708, 599, 579, 679, 777, 379, 384, 681, 589, 899, 732,
+    705, // '@'..='O'
+    600, 705, 666, 526, 618, 729, 668, 971, 651, 629, 557, 333, 356, 333, 537,
+    525, // 'P'..='_'
+    400, 519, 592, 500, 580, 515, 358, 530, 609, 307, 291, 571, 310, 904, 611,
+    557, // '`'..='o'
+    596, 569, 443, 444, 341, 594, 515, 776, 538, 522, 460, 341, 301, 341, 537, // 'p'..='~'
 ];
 
 /// Width of `text` in ems as the burn sets it: each glyph's own advance
@@ -2401,21 +2568,21 @@ fn text_width_em(text: &str) -> f64 {
         .chars()
         .map(|c| match c {
             ' '..='~' => u32::from(ASCII_ADVANCE[c as usize - ' ' as usize]),
-            '\u{b7}' => 260,
-            '\u{2014}' => 600,
-            '\u{2013}' => 400,
-            '\u{2018}' | '\u{2019}' => 222,
-            '\u{201c}' | '\u{201d}' => 387,
-            '\u{2026}' => 1000,
+            '\u{b7}' => 300,
+            '\u{2014}' => 825,
+            '\u{2013}' => 525,
+            '\u{2018}' | '\u{2019}' => 217,
+            '\u{201c}' | '\u{201d}' => 427,
+            '\u{2026}' => 833,
             // Japanese and Korean script, and full-width forms: a full em.
             '\u{2e80}'..='\u{9fff}'
             | '\u{ac00}'..='\u{d7af}'
             | '\u{f900}'..='\u{faff}'
             | '\u{ff00}'..='\u{ffef}' => 1000,
-            // Accented capitals ("Ō", "Æ") as wide as the widest capitals.
-            c if c.is_uppercase() => 850,
-            // Accented lowercase and the rest: as wide as the widest
-            // lowercase ("ō" 0.61 em).
+            // Accented capitals ("Ō", "Æ") as wide as the wide capitals.
+            c if c.is_uppercase() => 910,
+            // Accented lowercase and the rest: as wide as the wide
+            // lowercase ("ō" 0.56 em).
             _ => 620,
         })
         .sum();
@@ -2588,18 +2755,19 @@ fn collapse_lines(lines: Vec<String>, kind: PageKind) -> Vec<String> {
             date_only(caps.last().unwrap())
         )];
     }
-    // Two lines; a third when all three still fit one line of the strip
-    // (14 pt, 8 pt inset) on the narrowest page ("Ho Chi Minh Campaign
-    // Museum · War Remnants Museum · Saigon Central Post Office"): the
-    // page names what it shows.
-    let three_fit =
-        caps.len() > 2 && fits_one_line(&caps[..3].join(" \u{b7} "), 14.0, 8.0, NARROWEST_PAGE_IN);
+    // Two lines; a third when all three still fit one line of the caption
+    // plate at its widest ("Ho Chi Minh Campaign Museum · War Remnants
+    // Museum · Saigon Central Post Office"): the page names what it shows.
+    let three_fit = caps.len() > 2
+        && fits_one_line(
+            &caps[..3].join(" \u{b7} "),
+            f64::from(CAPTION_PT),
+            9.0,
+            MAX_PLATE_IN,
+        );
     caps.truncate(if three_fit { 3 } else { 2 });
     caps
 }
-
-/// Width (in) of the narrowest page any preset prints: Travel Landscape.
-const NARROWEST_PAGE_IN: f64 = 11.0;
 
 fn is_dateline(c: &str) -> bool {
     split_dateline(c).is_some()
@@ -2769,7 +2937,7 @@ fn fit_photo_focused(
     if p.whole && whole_if_cut {
         // The owner wants all of it (the glass floor at the bottom edge).
         let strip_px = (reserve.clamp(0.0, 1.0) * f64::from(th)).round() as u32;
-        return contain_on_page(&src, tw, th, strip_px);
+        return contain_on_page(&src, tw, th, strip_px, 0);
     }
     let (sw, sh) = (
         f64::from(src.width().max(1)),
@@ -2810,7 +2978,7 @@ fn fit_photo_focused(
             p.display_name()
         ));
         let strip_px = (reserve.clamp(0.0, 1.0) * th_f).round() as u32;
-        return contain_on_page(&src, tw, th, strip_px);
+        return contain_on_page(&src, tw, th, strip_px, 0);
     } else if cut {
         fb.push(format!(
             "crop: {} cannot keep every face in its cell; the biggest stay",
@@ -3175,6 +3343,7 @@ fn draw_fullbleed(
     p: &BookPhoto,
     (tw, th): (u32, u32),
     strip_px: u32,
+    safe: SafeZone,
     out: &Path,
     ff: &Fit,
     fb: &mut Vec<String>,
@@ -3186,7 +3355,10 @@ fn draw_fullbleed(
     let cuts_faces = p.crop_focus.is_none() && frame_cuts(p, f64::from(tw), f64::from(th), reserve);
     if cuts_faces {
         let src = load(p, ff.ffmpeg, fb);
-        return save_jpg(&contain_on_page(&src, tw, th, strip_px), out);
+        return save_jpg(
+            &contain_on_page(&src, tw, th, strip_px, safe_inset_px(safe)),
+            out,
+        );
     }
     save_jpg(
         &fit_photo_focused(p, p.crop_focus, (tw, th), reserve, true, ff, fb),
@@ -3194,14 +3366,18 @@ fn draw_fullbleed(
     )
 }
 
-/// `src` whole, as large as fits in `tw`x`th` above a `strip_px` bottom
-/// strip, centred on the book's dark ground.
-fn contain_on_page(src: &RgbImage, tw: u32, th: u32, strip_px: u32) -> RgbImage {
-    let avail_h = th.saturating_sub(strip_px).max(th / 2);
-    let scale = (f64::from(tw) / f64::from(src.width().max(1)))
+/// `src` whole, as large as fits in `tw`x`th` inside an `inset` margin
+/// (px; the safe zone, so the vendor's trim never reaches it) and above a
+/// `strip_px` bottom strip, centred on the book's dark ground.
+fn contain_on_page(src: &RgbImage, tw: u32, th: u32, strip_px: u32, inset: u32) -> RgbImage {
+    let inset = inset.min(tw / 4).min(th / 4);
+    let avail_w = tw - 2 * inset;
+    let bottom = strip_px.max(inset);
+    let avail_h = th.saturating_sub(bottom + inset).max(th / 2);
+    let scale = (f64::from(avail_w) / f64::from(src.width().max(1)))
         .min(f64::from(avail_h) / f64::from(src.height().max(1)));
     let (w, h) = (
-        ((f64::from(src.width()) * scale).round() as u32).clamp(1, tw),
+        ((f64::from(src.width()) * scale).round() as u32).clamp(1, avail_w),
         ((f64::from(src.height()) * scale).round() as u32).clamp(1, avail_h),
     );
     let fitted = image::imageops::resize(src, w, h, image::imageops::FilterType::Lanczos3);
@@ -3210,9 +3386,15 @@ fn contain_on_page(src: &RgbImage, tw: u32, th: u32, strip_px: u32) -> RgbImage 
         &mut page,
         &fitted,
         i64::from((tw - w) / 2),
-        i64::from((avail_h - h) / 2),
+        i64::from(inset + (avail_h - h) / 2),
     );
     page
+}
+
+/// Pixels (at 300 dpi) of the widest side safe margin: what a page shown
+/// whole keeps clear on every side.
+fn safe_inset_px(safe: SafeZone) -> u32 {
+    (safe.edge_in.max(safe.gutter_in) * 300.0).round() as u32
 }
 
 fn draw_half(
@@ -3313,7 +3495,14 @@ fn whole_fill(cell_aspect: f64, photo_aspect: f64) -> f64 {
 /// trimming its sides, and very unequal photo sizes cost a little. The
 /// photos keep their slot order, read top to bottom and left to right,
 /// so a page reads in time order.
+#[cfg(test)]
 fn grid_layout(slot: &[&BookPhoto], w: f64, h: f64, gap: f64) -> Vec<Rect> {
+    grid_layout_framed(slot, w, h, gap, gap)
+}
+
+/// [`grid_layout`] with `outer` (not `gap`) between the cells and the
+/// page edges.
+fn grid_layout_framed(slot: &[&BookPhoto], w: f64, h: f64, gap: f64, outer: f64) -> Vec<Rect> {
     const BALANCE: f64 = 0.3;
     // How much a photo's faces raise the cost of cropping or shrinking it.
     let people_weight = |p: &BookPhoto| 1.0 + 0.5 * f64::from(p.people.min(4));
@@ -3336,7 +3525,7 @@ fn grid_layout(slot: &[&BookPhoto], w: f64, h: f64, gap: f64) -> Vec<Rect> {
     };
     for rows in splits {
         // Photos keep their order (time order): only the rows vary.
-        let avail_h = h - gap * (rows.len() + 1) as f64;
+        let avail_h = h - gap * (rows.len() - 1) as f64 - 2.0 * outer;
         let mut at = 0;
         // (photo, row, share of the row width); `natural` holds each
         // row's height before stretching to fill the page.
@@ -3349,7 +3538,7 @@ fn grid_layout(slot: &[&BookPhoto], w: f64, h: f64, gap: f64) -> Vec<Rect> {
             let members = at..at + k;
             at += k;
             let sum: f64 = members.clone().map(|i| aspect(slot[i])).sum();
-            let row_w = w - gap * (k + 1) as f64;
+            let row_w = w - gap * (k - 1) as f64 - 2.0 * outer;
             natural.push(row_w / sum);
             fixed.push(k == 1 && sum >= PANORAMA_ASPECT);
             // Side by side, the owner's photos share the row evenly: a door
@@ -3386,16 +3575,16 @@ fn grid_layout(slot: &[&BookPhoto], w: f64, h: f64, gap: f64) -> Vec<Rect> {
             .collect();
         let mut cells = vec![(0.0, 0.0, 0.0, 0.0); n];
         let mut cost = 0.0;
-        let mut y = gap;
-        let mut x = gap;
+        let mut y = outer;
+        let mut x = outer;
         let mut row = 0;
         for &(i, r, share) in &placed {
             if r != row {
                 y += row_h[row] + gap;
-                x = gap;
+                x = outer;
                 row = r;
             }
-            let row_w = w - gap * (rows[r] + 1) as f64;
+            let row_w = w - gap * (rows[r] - 1) as f64 - 2.0 * outer;
             let cw = row_w * share;
             cells[i] = (x, y, cw, row_h[r]);
             x += cw + gap;
@@ -3488,9 +3677,12 @@ fn grid_layout(slot: &[&BookPhoto], w: f64, h: f64, gap: f64) -> Vec<Rect> {
 }
 
 /// [`grid_layout`] on a `w` x `h` page (any unit) with the book's gutter,
-/// 1% of the page width: one geometry for sizing, drawing and captions.
+/// 1% of the page width, between photos and none at the page edges: the
+/// outer photos run off the page like a full-page photo, so the vendor's
+/// trim takes photo, not an uneven sliver of dark border. One geometry for
+/// sizing, drawing and captions.
 fn grid_cells(slot: &[&BookPhoto], w: f64, h: f64) -> Vec<Rect> {
-    grid_layout(slot, w, h, w / 100.0)
+    grid_layout_framed(slot, w, h, w / 100.0, 0.0)
 }
 
 /// Lowest print resolution a photo is stretched to.
@@ -3552,11 +3744,20 @@ fn draw_grid(
 /// The whole route map on the page: the card is a wide film frame, and
 /// cropping it to the page would cut off the ends of the trip (Singapore,
 /// home). It sits centred on the book's dark ground.
-fn draw_map_page(card: &Path, tw: u32, th: u32, out: &Path) -> Result<(), crate::MediaError> {
+fn draw_map_page(
+    card: &Path,
+    tw: u32,
+    th: u32,
+    safe: SafeZone,
+    out: &Path,
+) -> Result<(), crate::MediaError> {
     // Upright: the owner's own front cover may be a JPEG that carries an
     // EXIF orientation, and the cover itself prints it oriented.
     let d = open_oriented(card).map_err(|e| crate::MediaError::Io(format!("map card: {e}")))?;
-    save_jpg(&contain_on_page(&d.to_rgb8(), tw, th, 0), out)
+    save_jpg(
+        &contain_on_page(&d.to_rgb8(), tw, th, 0, safe_inset_px(safe)),
+        out,
+    )
 }
 
 fn draw_text_placeholder(
@@ -3603,20 +3804,90 @@ fn typst_text_png(
     scratch_png: &Path,
 ) -> Option<image::DynamicImage> {
     let doc = format!(
-        "#set page(width: 11in, height: auto, fill: none, margin: 0in)\n#set text(font: {BOOK_FONTS}, fill: white)\n#align(center)[#text(size: 44pt, weight: \"bold\")[{}]]\n#align(center)[#text(size: 20pt, weight: \"medium\")[{}]]\n",
+        "#set page(width: 11in, height: auto, fill: none, margin: 0in)\n#set text(font: {BOOK_SERIF}, fill: white)\n#align(center)[#text(size: 46pt, weight: \"semibold\", tracking: -0.01em)[{}]]\n#v(4pt)\n#align(center)[#text(font: {BOOK_SANS}, size: 17pt, tracking: 0.08em)[{}]]\n",
         typ_escape(title),
         typ_escape(sub)
     );
-    crate::titlecard::render_text_png(typst_bin, &doc, scratch_png, 200).ok()?;
+    let fonts = book_font_dir();
+    crate::titlecard::render_text_png_with_fonts(
+        typst_bin,
+        &doc,
+        scratch_png,
+        200,
+        fonts.as_deref(),
+    )
+    .ok()?;
     let img = image::open(scratch_png).ok();
     let _ = std::fs::remove_file(scratch_png);
     img
 }
 
-/// Typst font list for every caption, title and the cover: the bundled
-/// sans first, then sans faces macOS and Windows ship. Typst's own
-/// fallback serif prints a comma like a full stop ("October 3–30. 2026").
-const BOOK_FONTS: &str = r#"("DejaVu Sans", "Avenir Next", "Helvetica Neue", "Arial")"#;
+/// The serif for every title, the owner's captions and the cover: Source
+/// Serif 4, bundled ([`BOOK_FONT_FILES`]) so the book prints the same on
+/// any machine, then Japanese faces macOS and Windows ship for names the
+/// Source fonts lack.
+const BOOK_SERIF: &str =
+    r#"("Source Serif 4", "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP")"#;
+
+/// The book's bundled fonts (SIL Open Font License; see
+/// `resources/fonts`), written once to a cache directory Typst reads with
+/// `--font-path`.
+const BOOK_FONT_FILES: [(&str, &[u8]); 5] = [
+    (
+        "SourceSerif4-Regular.ttf",
+        include_bytes!("../../../../resources/fonts/SourceSerif4-Regular.ttf"),
+    ),
+    (
+        "SourceSerif4-It.ttf",
+        include_bytes!("../../../../resources/fonts/SourceSerif4-It.ttf"),
+    ),
+    (
+        "SourceSerif4-Semibold.ttf",
+        include_bytes!("../../../../resources/fonts/SourceSerif4-Semibold.ttf"),
+    ),
+    (
+        "SourceSans3-Regular.ttf",
+        include_bytes!("../../../../resources/fonts/SourceSans3-Regular.ttf"),
+    ),
+    (
+        "SourceSans3-Semibold.ttf",
+        include_bytes!("../../../../resources/fonts/SourceSans3-Semibold.ttf"),
+    ),
+];
+
+/// The directory holding [`BOOK_FONT_FILES`], written on first use;
+/// `None` (Typst then falls back to system fonts) when it cannot be.
+fn book_font_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("triptape-book-fonts-{}", env!("CARGO_PKG_VERSION")));
+        std::fs::create_dir_all(&dir).ok()?;
+        for (name, bytes) in BOOK_FONT_FILES {
+            let path = dir.join(name);
+            let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
+            if !fresh {
+                // Write beside, then rename: another export may be reading.
+                let tmp = dir.join(format!("{name}.{}", std::process::id()));
+                std::fs::write(&tmp, bytes).ok()?;
+                std::fs::rename(&tmp, &path).ok()?;
+            }
+        }
+        Some(dir)
+    })
+    .clone()
+}
+
+/// Typst arguments that add the bundled book fonts.
+fn font_args() -> Vec<std::ffi::OsString> {
+    book_font_dir()
+        .map(|d| vec!["--font-path".into(), d.into_os_string()])
+        .unwrap_or_default()
+}
+
+/// The sans for datelines and grid captions, with the same Japanese
+/// fallbacks.
+const BOOK_SANS: &str = r#"("Source Sans 3", "Hiragino Sans", "Yu Gothic", "Noto Sans CJK JP")"#;
 
 /// Width / height of a cover tile in the 4×3 mosaic above the title band
 /// (882×981 px on a 12-inch cover): faces are checked against it.
@@ -3830,6 +4101,65 @@ fn save_cover(
     }
 }
 
+/// The size covers are drawn at inside a `size` cover, and the margin (px)
+/// around them: [`SafeZone::cover_in`] at 300 dpi.
+fn cover_inner((tw, th): (u32, u32), safe: SafeZone) -> ((u32, u32), u32) {
+    let m = ((safe.cover_in * 300.0).round() as u32)
+        .min(tw / 8)
+        .min(th / 8);
+    ((tw - 2 * m, th - 2 * m), m)
+}
+
+/// Rewrite the cover at `path` (drawn at the inner size) as a full `size`
+/// cover with a `margin` frame: the book's dark ground behind a mosaic,
+/// or (`blur`) a soft, dimmed copy of the picture itself, so a map or
+/// photo seems to run on to the edge though nothing in it is cut.
+fn frame_cover(
+    path: &Path,
+    (tw, th): (u32, u32),
+    margin: u32,
+    blur: bool,
+    fallbacks: &mut Vec<String>,
+) -> Option<PathBuf> {
+    let framed = open_oriented(path)
+        .map_err(|e| crate::MediaError::Io(format!("{}: {e}", path.display())))
+        .map(|img| framed_cover(&img.to_rgb8(), (tw, th), margin, blur));
+    save_cover(framed, path, "cover frame", fallbacks)
+}
+
+/// `inner` centred on a `tw`x`th` canvas with a `margin` frame (see
+/// [`frame_cover`]).
+fn framed_cover(inner: &RgbImage, (tw, th): (u32, u32), margin: u32, blur: bool) -> RgbImage {
+    let mut canvas = if blur {
+        // Cover-scaled, blurred small (fast), dimmed a little so the frame
+        // reads as backdrop.
+        let (sw, sh) = (tw.div_ceil(12).max(1), th.div_ceil(12).max(1));
+        let small = image::imageops::resize(inner, sw, sh, image::imageops::FilterType::Triangle);
+        let mut soft = image::imageops::blur(&small, 3.0);
+        for px in soft.pixels_mut() {
+            for c in px.0.iter_mut() {
+                *c = (f32::from(*c) * 0.82) as u8;
+            }
+        }
+        image::imageops::resize(&soft, tw, th, image::imageops::FilterType::Triangle)
+    } else {
+        solid(tw, th, Rgb([18, 20, 26]))
+    };
+    let (iw, ih) = (tw.saturating_sub(2 * margin), th.saturating_sub(2 * margin));
+    let fitted = if inner.dimensions() == (iw, ih) {
+        inner.clone()
+    } else {
+        image::imageops::resize(
+            inner,
+            iw.max(1),
+            ih.max(1),
+            image::imageops::FilterType::Lanczos3,
+        )
+    };
+    image::imageops::replace(&mut canvas, &fitted, i64::from(margin), i64::from(margin));
+    canvas
+}
+
 /// Most tiles the sights mosaic holds (four by four).
 const SIGHT_TILES: usize = 16;
 
@@ -3986,8 +4316,11 @@ fn write_typst_and_compile(
     };
     let pdf_name = if bleed { "press.pdf" } else { "proof.pdf" };
     let typ_name = if bleed { "press.typ" } else { "proof.typ" };
+    // Trim sits centred on a press page: captions are placed from trim.
+    let (mx, my) = ((pw - tw_in) / 2.0, (ph - th_in) / 2.0);
+    let safe = opts.vendor.safe();
     let mut typ = format!(
-        "#set page(width: {pw}in, height: {ph}in, margin: 0in)\n#set text(font: {BOOK_FONTS}, size: 14pt, fill: white)\n"
+        "#set page(width: {pw}in, height: {ph}in, margin: 0in)\n#set text(font: {BOOK_SERIF}, size: {CAPTION_PT}pt, fill: white, number-type: \"lining\")\n#set par(leading: 0.42em, justify: false)\n"
     );
     match cover {
         Some(c) => typ.push_str(&format!(
@@ -4018,54 +4351,55 @@ fn write_typst_and_compile(
         // the bottom row must clear.
         let mut strip_pt = 0.0;
         if let Some(lines) = texts.lines.get(&page_no).filter(|l| !l.is_empty()) {
-            // Chapter title pages and day banners carry a bigger strip, so
-            // they read as an opening without dimming the photo.
-            let (size, inset) = if texts.titles.contains(&page_no) {
-                (24, 14)
-            } else {
-                (14, 8)
-            };
+            // Chapter title pages and day banners carry a bigger heading,
+            // so they read as an opening without dimming the photo.
+            let title_page = texts.titles.contains(&page_no);
+            let (size, inset) = plate_type(title_page);
             // [`page_caption`] already punctuates: "…for 8 years. ·
             // Paradox Singapore" keeps its full stop.
             let clean: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
-            let title_page = texts.titles.contains(&page_no);
-            if title_page && clean.len() > 1 {
+            let plate_w = safe.plate_w(tw_in, title_page);
+            let body = if title_page && clean.len() > 1 {
                 // The day heading on its own line; the owner's words and
                 // the places beneath it in caption size, never fused into
                 // one three-line block.
-                let head = clean[0];
                 let rest = title_rest_lines(&clean[1..])
                     .iter()
-                    .map(|l| format!("#text(size: 14pt)[{}]", typ_escape(l)))
+                    .map(|l| caption_markup(l))
                     .collect::<Vec<_>>()
                     .join(" \\ ");
-                strip_pt = title_strip_pt(&clean, size, inset, pw);
-                typ.push_str(&format!(
-                    "#place(bottom + center)[#rect(fill: rgb(18, 20, 26).transparentize(20%), inset: {inset}pt)[#align(center)[#text(size: {size}pt)[{}] \\ {}]]]\n",
-                    typ_escape(head),
-                    rest
-                ));
+                strip_pt = title_strip_pt(&clean, size, inset, plate_w);
+                format!("{} \\ #v(2pt){}", heading_markup(clean[0], size), rest)
+            } else if title_page {
+                strip_pt = heading_height_pt(clean[0], size, inset, plate_w);
+                heading_markup(clean[0], size)
             } else {
                 let text = clean.join(" · ");
-                strip_pt = strip_height_pt(&text, size, inset, pw);
-                typ.push_str(&format!(
-                    "#place(bottom + center)[#rect(fill: rgb(18, 20, 26).transparentize(20%), inset: {inset}pt)[#text(size: {size}pt)[{}]]]\n",
-                    typ_escape(&text)
-                ));
-            }
+                strip_pt = strip_height_pt(&text, size, inset, plate_w);
+                caption_markup(&text)
+            };
+            strip_pt += safe.edge_in * 72.0;
+            typ.push_str(&plate_typ(
+                (mx, my),
+                (tw_in, th_in),
+                safe,
+                page_no,
+                (title_page, inset),
+                &body,
+            ));
         }
         for (rect, text) in texts.cells.get(&page_no).into_iter().flatten() {
             // Grid cells end above the page strip, so a cell caption needs
-            // no lift unless its cell still reaches into the strip's band.
-            // Only by as much as the cell actually runs into the strip.
-            let overlap = rect.1 + rect.3 - (1.0 - strip_pt / (ph * 72.0));
-            let lift = (overlap * ph * 72.0).max(0.0);
+            // no lift unless its cell still reaches into the strip's band
+            // or below the safe line.
+            let lift = cell_lift_pt(*rect, strip_pt, safe, th_in);
             typ.push_str(&cell_caption_typ(
                 (pw, ph),
                 (tw_in, th_in),
                 *rect,
                 lift,
                 text,
+                safe.sides(page_no),
             ));
         }
         if i + 1 < jpegs.len() {
@@ -4081,11 +4415,15 @@ fn write_typst_and_compile(
     let typ_path = out_dir.join(typ_name);
     std::fs::write(&typ_path, &typ).map_err(|e| crate::MediaError::Io(e.to_string()))?;
     let pdf = out_dir.join(pdf_name);
-    let st = triptape_core::process::output(Command::new(&opts.typst_bin).args([
-        "compile",
-        &typ_path.to_string_lossy(),
-        &pdf.to_string_lossy(),
-    ]))
+    let st = triptape_core::process::output(
+        Command::new(&opts.typst_bin)
+            .args([
+                "compile",
+                &typ_path.to_string_lossy(),
+                &pdf.to_string_lossy(),
+            ])
+            .args(font_args()),
+    )
     .map_err(|e| crate::MediaError::Io(format!("spawn {}: {e}", opts.typst_bin)))?;
     if !st.status.success() {
         return Err(crate::MediaError::Io(format!(
@@ -4117,15 +4455,19 @@ fn burn_captions(
         .collect::<Vec<_>>()
         .join(",");
     let result = (|| {
-        let st = triptape_core::process::output(Command::new(&opts.typst_bin).args([
-            "compile",
-            &out_dir.join("proof.typ").to_string_lossy(),
-            &raster.join("p{p}.png").to_string_lossy(),
-            "--ppi",
-            "300",
-            "--pages",
-            &pages,
-        ]))
+        let st = triptape_core::process::output(
+            Command::new(&opts.typst_bin)
+                .args([
+                    "compile",
+                    &out_dir.join("proof.typ").to_string_lossy(),
+                    &raster.join("p{p}.png").to_string_lossy(),
+                    "--ppi",
+                    "300",
+                    "--pages",
+                    &pages,
+                ])
+                .args(font_args()),
+        )
         .map_err(|e| crate::MediaError::Io(format!("spawn {}: {e}", opts.typst_bin)))?;
         if !st.status.success() {
             return Err(crate::MediaError::Io(format!(
@@ -4154,54 +4496,169 @@ fn burn_captions(
 }
 
 /// Height in page pixels of the band each captioned cell keeps below its
-/// photo: the caption box as [`cell_caption_typ`] draws it (11 pt text,
-/// 6 pt inset, wrapped to the cell).
+/// photo: the caption box as [`cell_caption_typ`] draws it ([`CELL_PT`]
+/// text, 6 pt inset, wrapped to the cell), plus any lift that keeps it
+/// above the safe line ([`cell_lift_pt`]). `rect`s are page fractions.
 fn caption_bars(
     cells: &[(usize, Rect, String)],
     n: usize,
     preset: BookPreset,
+    safe: SafeZone,
+    page_no: usize,
     th: u32,
 ) -> Vec<u32> {
     let (w_in, h_in) = preset.trim_inches();
     let px_per_pt = f64::from(th) / (h_in * 72.0);
+    let (l, r) = safe.sides(page_no);
     let mut bars = vec![0u32; n];
     for (k, rect, text) in cells {
-        let usable_pt = (rect.2 * w_in * 72.0 - 12.0).max(36.0);
-        let lines = (text.chars().count() as f64 * 11.0 * 0.55 / usable_pt)
+        let usable_pt = (cell_text_w_in(*rect, w_in, (l, r)) * 72.0 - 12.0).max(36.0);
+        let size = f64::from(CELL_PT);
+        let lines = (text.chars().count() as f64 * size * 0.55 / usable_pt)
             .ceil()
             .max(1.0);
-        let box_pt = lines * 11.0 * 1.3 + 12.0 + 10.0;
+        let box_pt = lines * size * 1.3 + 12.0 + 10.0;
+        let lift = cell_lift_pt(*rect, 0.0, safe, h_in);
         if let Some(b) = bars.get_mut(*k) {
-            *b = (box_pt * px_per_pt).round() as u32;
+            *b = ((box_pt + lift) * px_per_pt).round() as u32;
         }
     }
     bars
 }
 
-/// Pixels of a page (`th` tall at 300 dpi) the bottom caption strip will
-/// cover: [`strip_height_pt`] at the size the burn uses (large for titles
-/// and day banners).
-fn strip_px(lines: &[String], title: bool, preset: BookPreset, th: u32) -> u32 {
+/// How far (pt) a cell caption rises above its cell's bottom so it clears
+/// both the page strip (`strip_pt` tall, safe margin included) and the
+/// bottom safe line. `rect` is in page fractions on a `page_h`-inch page.
+fn cell_lift_pt(rect: Rect, strip_pt: f64, safe: SafeZone, page_h: f64) -> f64 {
+    let floor_pt = strip_pt.max(safe.edge_in * 72.0);
+    let bottom_pt = (rect.1 + rect.3) * page_h * 72.0;
+    (bottom_pt - (page_h * 72.0 - floor_pt)).max(0.0)
+}
+
+/// Width (in) a cell caption may wrap to: the cell, less any part of it
+/// outside the side safe lines `(left, right)`.
+fn cell_text_w_in((x, _, w, _): Rect, page_w: f64, (l, r): (f64, f64)) -> f64 {
+    let x0 = (x * page_w).max(l);
+    let x1 = ((x + w) * page_w).min(page_w - r);
+    (x1 - x0).max(0.5)
+}
+
+/// Pixels of a page (`th` tall at 300 dpi) the bottom caption strip takes:
+/// the plate ([`strip_height_pt`] at the size the burn uses, large for
+/// titles and day banners) plus the safe margin under it.
+fn strip_px(lines: &[String], title: bool, preset: BookPreset, safe: SafeZone, th: u32) -> u32 {
     if lines.is_empty() {
         return 0;
     }
-    let (size, inset) = if title { (24, 14) } else { (14, 8) };
+    let (size, inset) = plate_type(title);
     let (w_in, h_in) = preset.trim_inches();
+    let plate_w = safe.plate_w(w_in, title);
     let pt = if title && lines.len() > 1 {
-        title_strip_pt(lines, size, inset, w_in)
+        title_strip_pt(lines, size, inset, plate_w)
+    } else if title {
+        heading_height_pt(&lines[0], size, inset, plate_w)
     } else {
-        strip_height_pt(&lines.join(" · "), size, inset, w_in)
-    };
+        strip_height_pt(&lines.join(" · "), size, inset, plate_w)
+    } + safe.edge_in * 72.0;
     (pt / (h_in * 72.0) * f64::from(th)).round() as u32
+}
+
+/// Day titles and chapter headings (pt).
+const TITLE_PT: u32 = 28;
+/// The places line under a day heading (pt).
+const PLACES_PT: u32 = 15;
+/// Page captions: the owner's words and places (pt).
+const CAPTION_PT: u32 = 13;
+/// Datelines inside a caption (pt), set in the sans.
+const DATELINE_PT: u32 = 10;
+/// Captions on one grid photo (pt).
+const CELL_PT: u32 = 10;
+
+/// (type size, plate inset) in pt for a page caption plate.
+fn plate_type(title: bool) -> (u32, u32) {
+    if title {
+        (TITLE_PT, 14)
+    } else {
+        (CAPTION_PT, 9)
+    }
+}
+
+/// Typst for a day or chapter heading: the day and date large, the
+/// places it names on a lighter line beneath.
+fn heading_markup(text: &str, size: u32) -> String {
+    let (day, places) = heading_parts(text);
+    let head = format!(
+        "#text(size: {size}pt, weight: \"semibold\", tracking: -0.005em)[{}]",
+        typ_escape(day)
+    );
+    match places {
+        Some(p) => format!(
+            "{head} \\ #v(1pt)#text(size: {PLACES_PT}pt, tracking: 0.01em)[{}]",
+            typ_escape(p)
+        ),
+        None => head,
+    }
+}
+
+/// Height (pt) of a heading plate as [`heading_markup`] sets it.
+fn heading_height_pt(text: &str, size: u32, inset: u32, plate_w: f64) -> f64 {
+    let (day, places) = heading_parts(text);
+    strip_height_pt(day, size, inset, plate_w)
+        + places.map_or(0.0, |p| {
+            strip_height_pt(p, PLACES_PT, inset, plate_w) - 2.0 * f64::from(inset)
+        })
+}
+
+/// Typst for a caption line: the owner's words and places in the serif,
+/// datelines ("Day 7 · Fri, Oct 9") in the smaller sans, so the record of
+/// when reads apart from what was said.
+fn caption_markup(text: &str) -> String {
+    text.split(" \u{b7} ")
+        .map(|seg| {
+            if is_dateline(seg) {
+                format!(
+                    "#text(font: {BOOK_SANS}, size: {DATELINE_PT}pt, tracking: 0.04em)[{}]",
+                    typ_escape(seg)
+                )
+            } else {
+                typ_escape(seg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Typst for a page's caption plate: centred between the side safe lines
+/// of page `page_no` (binding side wider), its bottom on the bottom safe
+/// line, wrapping at [`SafeZone::plate_w`]. `margin` is where trim starts
+/// on the PDF page (bleed on press pages).
+fn plate_typ(
+    (mx, my): (f64, f64),
+    (tw, th): (f64, f64),
+    safe: SafeZone,
+    page_no: usize,
+    (title, inset): (bool, u32),
+    body: &str,
+) -> String {
+    let (l, r) = safe.sides(page_no);
+    let w = safe.plate_w(tw, title);
+    let x = (l + (tw - r)) / 2.0 - w / 2.0;
+    format!(
+        "#place(top + left, dx: {:.4}in, dy: {:.4}in)[#box(width: {w:.4}in, height: {:.4}in)[#place(bottom + center)[#box(fill: rgb(18, 20, 26).transparentize(22%), inset: (x: {}pt, y: {inset}pt), radius: 3pt)[#align(center)[{body}]]]]]\n",
+        mx + x,
+        my,
+        th - safe.edge_in,
+        inset + 4,
+    )
 }
 
 /// Height (pt) of a title page's strip as the burn draws it: the heading
 /// on its own line at `size`, the rest beneath it at caption size.
 fn title_strip_pt<S: AsRef<str>>(lines: &[S], size: u32, inset: u32, page_w: f64) -> f64 {
-    strip_height_pt(lines[0].as_ref(), size, inset, page_w)
+    heading_height_pt(lines[0].as_ref(), size, inset, page_w)
         + title_rest_lines(&lines[1..])
             .iter()
-            .map(|l| strip_height_pt(l, 14, 0, page_w))
+            .map(|l| strip_height_pt(l, CAPTION_PT, 0, page_w))
             .sum::<f64>()
 }
 
@@ -4234,28 +4691,37 @@ fn strip_height_pt(text: &str, size: u32, inset: u32, page_w: f64) -> f64 {
 }
 
 /// Typst for one caption on a grid photo whose cell is `rect` (fractions
-/// of the page): a strip along the bottom of that photo, wrapped to the
-/// cell's width. `page` is the PDF page and `trim` the page JPEG's size
-/// (inches); with bleed the JPEG is cover-scaled onto the larger page, so
-/// the cell is mapped the same way.
+/// of the page): a plate along the bottom of that photo, wrapped to the
+/// part of the cell inside the side safe lines `sides` (in, left/right).
+/// `page` is the PDF page and `trim` the page JPEG's size (inches); with
+/// bleed the JPEG is cover-scaled onto the larger page, so the cell is
+/// mapped the same way.
 fn cell_caption_typ(
     page: (f64, f64),
     trim: (f64, f64),
     (x, y, w, h): Rect,
     lift_pt: f64,
     text: &str,
+    (l, r): (f64, f64),
 ) -> String {
     let scale = (page.0 / trim.0).max(page.1 / trim.1);
     let (ox, oy) = (
         (page.0 - trim.0 * scale) / 2.0,
         (page.1 - trim.1 * scale) / 2.0,
     );
-    let (sw, sh) = (trim.0 * scale, trim.1 * scale);
+    let sh = trim.1 * scale;
+    let x0 = (x * trim.0).max(l);
+    let x1 = ((x + w) * trim.0).min(trim.0 - r);
+    let (x0, cw) = if x1 - x0 >= 0.5 {
+        (x0, x1 - x0)
+    } else {
+        (x * trim.0, w * trim.0)
+    };
     format!(
-        "#place(top + left, dx: {:.4}in, dy: {:.4}in)[#box(width: {:.4}in, height: {:.4}in)[#place(bottom + center, dy: {:.1}pt)[#block(fill: rgb(18, 20, 26).transparentize(20%), inset: 6pt, radius: 2pt)[#text(size: 11pt)[{}]]]]]\n",
-        ox + x * sw,
+        "#place(top + left, dx: {:.4}in, dy: {:.4}in)[#box(width: {:.4}in, height: {:.4}in)[#place(bottom + center, dy: {:.1}pt)[#block(fill: rgb(18, 20, 26).transparentize(22%), inset: (x: 8pt, y: 6pt), radius: 3pt)[#text(font: {BOOK_SANS}, size: {CELL_PT}pt)[{}]]]]]\n",
+        ox + x0 * scale,
         oy + y * sh,
-        w * sw,
+        cw * scale,
         h * sh,
         -6.0 - lift_pt,
         typ_escape(text)
@@ -4270,18 +4736,92 @@ fn typ_escape(t: &str) -> String {
         .replace('#', "\\#")
 }
 
+/// What `cover.jpg` and `back-cover.jpg` show, for the guide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoverArt {
+    Collage,
+    OwnerPicture,
+    Sights,
+    RouteMap,
+}
+
+impl CoverArt {
+    fn describe(self) -> &'static str {
+        match self {
+            CoverArt::Collage => "a photo collage with the trip's title",
+            CoverArt::OwnerPicture => "your own picture",
+            CoverArt::Sights => "a mosaic of the trip's sights",
+            CoverArt::RouteMap => "the trip's route map",
+        }
+    }
+}
+
+/// The steps that put the page JPEGs in `vendor`'s editor unchanged.
+fn vendor_steps(vendor: BookVendor, preset: BookPreset, counted: usize) -> String {
+    let size = preset.name();
+    let steps: &[&str] = match vendor {
+        BookVendor::Shutterfly => &[
+            "Start a hard cover photo book in the matching size and choose to make it yourself (no autofill).",
+            "Add pages until the book has as many as this export, then upload every page_*.jpg.",
+            "Give every page the one-photo, edge-to-edge layout and drop the JPEGs on in order.",
+            "Leave each photo at its smallest zoom, centred: never zoom or drag a page.",
+            "Shutterfly reports no warnings for these pages; check each spread against proof.pdf anyway.",
+        ],
+        BookVendor::Snapfish => &[
+            "Start a hard cover photo book in the matching size with a plain theme, and add pages to match this export.",
+            "In Spreads view give every page the first one-photo (full page) layout before placing photos.",
+            "Upload every page_*.jpg and place them in order, then the covers.",
+            "Leave each photo at its smallest zoom, centred.",
+        ],
+        BookVendor::Mixbook => &[
+            "Start a blank hard cover book in the matching size and add pages to match this export.",
+            "Give every page a one-photo layout that covers the dotted bleed line, and place the page_*.jpg files in order.",
+            "Leave each photo at its smallest zoom, centred.",
+        ],
+        BookVendor::Generic => &[
+            "Create a book in the matching size with as many pages as this export.",
+            "Give every page a one-photo, full-bleed layout and place the page_*.jpg files in order.",
+            "Spread halves (if any) go on facing left and right pages.",
+            "Leave each photo at its smallest zoom, centred.",
+        ],
+    };
+    let mut out = format!(
+        "{} ({size}, {counted} pages):\n",
+        vendor.name().to_uppercase()
+    );
+    for (i, s) in steps.iter().enumerate() {
+        out.push_str(&format!("{}. {s}\n", i + 1));
+    }
+    out
+}
+
 fn guide_text(
     preset: BookPreset,
+    vendor: BookVendor,
     trip: &str,
     counted: usize,
     captions_burned: bool,
-    back_cover: bool,
+    covers: (Option<CoverArt>, Option<CoverArt>),
 ) -> String {
-    let back_note = if back_cover {
-        "\nback-cover.jpg is the trip's route map, for the back cover (not counted)."
-    } else {
-        ""
-    };
+    let safe = vendor.safe();
+    let cover_note = covers
+        .0
+        .map(|c| {
+            format!(
+                "cover.jpg is the front cover: {} (not counted).\n",
+                c.describe()
+            )
+        })
+        .unwrap_or_default();
+    let back_note = covers
+        .1
+        .map(|c| {
+            format!(
+                "back-cover.jpg is the back cover: {} (not counted).\n",
+                c.describe()
+            )
+        })
+        .unwrap_or_default();
     let (tw, th) = preset.trim_px();
     let caption_note = if captions_burned {
         "Captions are burned into the page JPEGs exactly as shown in proof.pdf."
@@ -4290,23 +4830,24 @@ fn guide_text(
         Add them in the vendor designer, or re-export with Typst installed before ordering."
     };
     format!(
-        "TripTape book export — {trip} ({}, {counted} interior pages)\n\
+        "TripTape book export — {trip} ({}, {counted} interior pages, made for {})\n\
         \n\
-        These page JPEGs are rendered at exact trim size ({tw}x{th}px, 300 dpi sRGB, quality ~90).\n\
-        cover.jpg is a suggested photo-collage cover (not counted); use it as the vendor cover or design your own in the vendor designer.{back_note}\n\
+        The page JPEGs are the full page ({tw}x{th}px, 300 dpi sRGB). Photos run to every\n\
+        edge on purpose: the service trims a little off each side. Every caption, title\n\
+        and the covers' key content sit at least {:.2} in from the edge ({:.2} in on the\n\
+        binding side, {:.2} in on the covers), so the trim only takes photo or background.\n\
+        {cover_note}{back_note}\
         \n\
-        MIXBOOK / MILK / VISTAPRINT (generic steps; confirm against the vendor gate record):\n\
-        1. Create a {} book with {counted} pages (above the 24-page vendor minimum; cover done separately).\n\
-        2. Upload the page_*.jpg files in order (page_001.jpg = first interior page).\n\
-        3. Drop each JPEG onto a full-bleed single-photo page layout, in order.\n\
-        4. Spread halves (if any) go on facing left/right full-bleed halves in order.\n\
-        5. Keep text/faces 0.5in from the gutter; nothing critical within 0.375in of trim.\n\
-        6. Review proof.pdf on screen before ordering; it shows the exact layout.\n\
+        {}\
         \n\
         Files: page JPEGs + proof.pdf (screen) + press.pdf (0.125in bleed, local shops only).\n\
         {caption_note}\n",
         preset.name(),
-        preset.name(),
+        vendor.name(),
+        safe.edge_in,
+        safe.gutter_in,
+        safe.cover_in,
+        vendor_steps(vendor, preset, counted),
     )
 }
 
@@ -4474,6 +5015,7 @@ mod tests {
     fn test_opts(typst_bin: &str) -> BookOptions {
         BookOptions {
             preset: BookPreset::P1,
+            vendor: BookVendor::Generic,
             trip_name: "Test".into(),
             typst_bin: typst_bin.into(),
             ffmpeg_bin: "ffmpeg".into(),
@@ -4925,12 +5467,12 @@ mod tests {
             "Victoria Harbour",
         ]);
         assert_eq!(collapse_lines(long.clone(), PageKind::Grid), long[..2]);
-        // The width it is measured against is the narrowest preset's.
-        let narrowest = [BookPreset::P1, BookPreset::P2]
-            .iter()
-            .map(|p| p.trim_inches().0)
-            .fold(f64::INFINITY, f64::min);
-        assert_eq!(NARROWEST_PAGE_IN, narrowest);
+        // The plate it is measured against fits every preset's safe width.
+        for p in [BookPreset::P1, BookPreset::P2] {
+            for v in [BookVendor::Generic, BookVendor::Snapfish] {
+                assert_eq!(v.safe().plate_w(p.trim_inches().0, false), MAX_PLATE_IN);
+            }
+        }
         // Never a fourth.
         let four = lines(&["Tokyo Tower", "Zojo-ji", "Shiba Park", "Atago Shrine"]);
         assert_eq!(collapse_lines(four.clone(), PageKind::Grid), four[..3]);
@@ -4939,16 +5481,20 @@ mod tests {
     #[test]
     fn text_width_follows_each_glyph() {
         // An "M" is wider than an "i"; ten of each tell apart.
-        assert!(text_width_em(&"M".repeat(10)) > 3.0 * text_width_em(&"i".repeat(10)));
+        assert!(text_width_em(&"M".repeat(10)) > 2.5 * text_width_em(&"i".repeat(10)));
         // Kanji take a full em; an accented capital is a capital's width.
         assert_eq!(text_width_em("浅草寺"), 3.0);
         assert!(text_width_em("Ō") > text_width_em("ō"));
-        // As Typst sets them at 24 pt on a 12 in page (836 pt of banner):
-        // the Day 19 heading wraps (870 pt), the Day 21 one fits (819 pt).
-        let wraps = "Day 19 · Wed, Oct 21 — Independence Palace · Ho Chi Minh Campaign Museum";
-        let fits = "Day 21 · Fri, Oct 23 — Marina Bay Sands · Flower Dome, Gardens by the Bay";
-        assert!(!heading_fits_one_line(wraps, 12.0));
-        assert!(heading_fits_one_line(fits, 12.0));
+        // The day and date at 28 pt and the places at 15 pt each take one
+        // line of the widest safe plate on a 12 in page (717 pt inside its
+        // inset); four long places do not fit a 6 in plate.
+        let plate = BookVendor::Generic.safe().plate_w(12.0, true);
+        let day19 = "Day 19 · Wed, Oct 21 — Independence Palace · Ho Chi Minh Campaign Museum";
+        let day21 = "Day 21 · Fri, Oct 23 — Marina Bay Sands · Flower Dome, Gardens by the Bay";
+        assert!(heading_fits_one_line(day19, plate));
+        assert!(heading_fits_one_line(day21, plate));
+        let crowded = "Day 19 · Wed, Oct 21 — Independence Palace · Ho Chi Minh Campaign Museum · War Remnants Museum · Saigon Central Post Office";
+        assert!(!heading_fits_one_line(crowded, 6.0));
     }
 
     /// `n` photos split evenly into `d` chapters (no chapters when `d` is 0).
@@ -5373,6 +5919,9 @@ mod tests {
             at("Marina Bay Sands"),
             at("Flower Dome, Gardens by the Bay"),
         );
+        // A 6 in plate (a narrow page's): the places line holds about
+        // 400 pt at 15 pt.
+        const NARROW: f64 = 6.0;
         let slot = [&durian, &dome];
         let heading = places_in_time_order(
             "Day 21 · Fri, Oct 23 — Singapore · Flower Dome, Gardens by the Bay",
@@ -5383,13 +5932,13 @@ mod tests {
             "Day 21 · Fri, Oct 23 — Singapore · Marina Bay Sands · Flower Dome, Gardens by the Bay"
         );
         assert_eq!(
-            one_line_heading(heading, &slot, 12.0),
+            one_line_heading(heading, &slot, NARROW),
             "Day 21 · Fri, Oct 23 — Marina Bay Sands · Flower Dome, Gardens by the Bay"
         );
         // One that fits keeps its city.
         let tokyo = "Day 6 · Thu, Oct 8 — Tokyo · Tsukiji Outer Market";
         assert_eq!(
-            one_line_heading(tokyo.to_string(), &[&at("Tsukiji Outer Market")], 12.0),
+            one_line_heading(tokyo.to_string(), &[&at("Tsukiji Outer Market")], NARROW),
             tokyo
         );
         // Unless the owner hid the city on that page (`--hide-city`): the
@@ -5397,7 +5946,7 @@ mod tests {
         let fits = "Day 21 · Fri, Oct 23 — Singapore · Marina Bay Sands · Flower Dome";
         let (durian, dome) = (at("Marina Bay Sands"), at("Flower Dome"));
         assert_eq!(
-            one_line_heading(fits.to_string(), &[&durian, &dome], 12.0),
+            one_line_heading(fits.to_string(), &[&durian, &dome], NARROW),
             fits
         );
         let hidden = BookPhoto {
@@ -5405,7 +5954,7 @@ mod tests {
             ..dome.clone()
         };
         assert_eq!(
-            one_line_heading(fits.to_string(), &[&durian, &hidden], 12.0),
+            one_line_heading(fits.to_string(), &[&durian, &hidden], NARROW),
             "Day 21 · Fri, Oct 23 — Marina Bay Sands · Flower Dome"
         );
         // A page that shows none of the heading's places keeps them all.
@@ -5414,24 +5963,24 @@ mod tests {
             ..at("Merlion Park")
         };
         assert_eq!(
-            one_line_heading(fits.to_string(), &[&elsewhere], 12.0),
+            one_line_heading(fits.to_string(), &[&elsewhere], NARROW),
             fits
         );
-        // The page's own places still too long for the 12 in book: the
-        // first visited, as many as fit.
+        // The page's own places still too long for an even narrower plate:
+        // the first visited, as many as fit.
         let (palace, museum) = (at("Independence Palace"), at("Ho Chi Minh Campaign Museum"));
         assert_eq!(
             one_line_heading(
                 "Day 19 · Wed, Oct 21 — Independence Palace · Ho Chi Minh Campaign Museum"
                     .to_string(),
                 &[&palace, &museum],
-                12.0
+                5.0
             ),
             "Day 19 · Wed, Oct 21 — Independence Palace"
         );
         // A single place stays, however long.
         let long = "Day 19 · Wed, Oct 21 — Ho Chi Minh Campaign Museum and War Remnants Museum";
-        assert_eq!(one_line_heading(long.to_string(), &[&museum], 12.0), long);
+        assert_eq!(one_line_heading(long.to_string(), &[&museum], NARROW), long);
     }
 
     #[test]
@@ -5490,7 +6039,14 @@ mod tests {
         let cell = (0.0, 0.0, 0.5, 0.5);
         let short = (0, cell, "Tea".to_string());
         let long = (2, cell, "Tea ".repeat(40));
-        let bars = caption_bars(&[short, long], 3, BookPreset::P1, 3600);
+        let bars = caption_bars(
+            &[short, long],
+            3,
+            BookPreset::P1,
+            BookVendor::Generic.safe(),
+            1,
+            3600,
+        );
         assert_eq!(bars.len(), 3);
         assert!(bars[0] > 0 && bars[1] == 0, "{bars:?}");
         assert!(bars[2] > bars[0], "longer words wrap: {bars:?}");
@@ -5898,6 +6454,7 @@ mod tests {
             (0.0, 0.5, 0.5, 0.49),
             strip,
             "Tea",
+            (0.9, 0.75),
         );
         assert!(
             lifted.contains(&format!("dy: {:.1}pt", -6.0 - strip)),
@@ -5909,8 +6466,103 @@ mod tests {
             (0.0, 0.0, 0.5, 0.49),
             0.0,
             "Tea",
+            (0.9, 0.75),
         );
         assert!(level.contains("dy: -6.0pt"), "{level}");
+        // A cell at the binding edge keeps its caption inside the gutter.
+        assert!(level.contains("dx: 0.9000in"), "{level}");
+    }
+
+    #[test]
+    fn captions_sit_inside_the_safe_zone_on_both_sides_of_the_spread() {
+        for vendor in [
+            BookVendor::Generic,
+            BookVendor::Shutterfly,
+            BookVendor::Snapfish,
+            BookVendor::Mixbook,
+        ] {
+            let safe = vendor.safe();
+            for preset in [BookPreset::P1, BookPreset::P2] {
+                let (tw, th) = preset.trim_inches();
+                for page_no in [1, 2] {
+                    let (l, r) = safe.sides(page_no);
+                    // The binding is on the left of odd (right-hand) pages.
+                    assert!(if page_no == 1 { l > r } else { r > l });
+                    for title in [false, true] {
+                        let typ = plate_typ((0.0, 0.0), (tw, th), safe, page_no, (title, 9), "x");
+                        let num = |key: &str| -> f64 {
+                            let at = typ.find(key).unwrap() + key.len();
+                            typ[at..].split("in").next().unwrap().parse().unwrap()
+                        };
+                        let (x, w, h) = (num("dx: "), num("box(width: "), num("height: "));
+                        assert!(x >= l - 1e-9, "{vendor:?} {preset:?} p{page_no}: {typ}");
+                        assert!(
+                            x + w <= tw - r + 1e-9,
+                            "{vendor:?} {preset:?} p{page_no}: {typ}"
+                        );
+                        // The plate's bottom is on the bottom safe line.
+                        assert!((h - (th - safe.edge_in)).abs() < 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bottom_row_cell_caption_rises_above_the_safe_line() {
+        let safe = BookVendor::Generic.safe();
+        // A cell down to the page's bottom edge with no page strip.
+        let lift = cell_lift_pt((0.0, 0.5, 0.5, 0.5), 0.0, safe, 12.0);
+        assert!((lift - safe.edge_in * 72.0).abs() < 1e-9);
+        // A cell ending above the strip needs none.
+        assert_eq!(cell_lift_pt((0.0, 0.0, 0.5, 0.5), 100.0, safe, 12.0), 0.0);
+        // Its band leaves room for the lift.
+        let bars = caption_bars(
+            &[(0, (0.0, 0.5, 0.5, 0.5), "Tea".to_string())],
+            1,
+            BookPreset::P1,
+            safe,
+            1,
+            3600,
+        );
+        assert!(bars[0] >= (safe.edge_in * 300.0) as u32, "{bars:?}");
+    }
+
+    #[test]
+    fn the_page_strip_reserves_the_safe_margin_below_the_plate() {
+        let lines = vec!["Taipei 101".to_string()];
+        for vendor in [BookVendor::Generic, BookVendor::Snapfish] {
+            let safe = vendor.safe();
+            let px = strip_px(&lines, false, BookPreset::P1, safe, 3600);
+            assert!(px > (safe.edge_in * 300.0) as u32, "{vendor:?}: {px}");
+        }
+    }
+
+    #[test]
+    fn vendors_cap_their_page_counts() {
+        assert_eq!(BookVendor::Shutterfly.max_pages(), 111);
+        assert_eq!(BookVendor::Snapfish.max_pages(), 150);
+        assert_eq!(
+            BookVendor::from_flag("SnapFish"),
+            Some(BookVendor::Snapfish)
+        );
+        assert_eq!(BookVendor::from_flag("walgreens"), None);
+    }
+
+    #[test]
+    fn covers_frame_inside_the_cover_safe_margin() {
+        let safe = BookVendor::Generic.safe();
+        let ((iw, ih), m) = cover_inner((3600, 3600), safe);
+        assert_eq!(m, 270);
+        assert_eq!((iw, ih), (3060, 3060));
+        let inner = solid(iw, ih, Rgb([200, 10, 10]));
+        let framed = framed_cover(&inner, (3600, 3600), m, false);
+        assert_eq!(framed.dimensions(), (3600, 3600));
+        // The frame is ground; the picture starts at the margin.
+        assert_eq!(framed.get_pixel(m - 1, m - 1).0, [18, 20, 26]);
+        assert_eq!(framed.get_pixel(m, m).0, [200, 10, 10]);
+        // Tiny test canvases keep most of their area.
+        assert_eq!(cover_inner((100, 100), safe).1, 12);
     }
 
     #[test]
@@ -6661,9 +7313,20 @@ mod tests {
         ));
         assert!(make_back_cover(&opts, (120, 120), &out, &mut notes).is_none());
         assert_eq!(notes.len(), 2, "{notes:?}");
-        let guide = guide_text(BookPreset::P1, "Trip", 24, true, true);
-        assert!(guide.contains("back-cover.jpg"));
-        assert!(!guide_text(BookPreset::P1, "Trip", 24, true, false).contains("back-cover"));
+        let g = |back: Option<CoverArt>| {
+            guide_text(
+                BookPreset::P1,
+                BookVendor::Generic,
+                "Trip",
+                24,
+                true,
+                (Some(CoverArt::OwnerPicture), back),
+            )
+        };
+        assert!(g(Some(CoverArt::Sights))
+            .contains("back-cover.jpg is the back cover: a mosaic of the trip's sights"));
+        assert!(g(Some(CoverArt::RouteMap)).contains("route map"));
+        assert!(!g(None).contains("back-cover"));
     }
 
     #[test]

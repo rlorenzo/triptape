@@ -7,7 +7,7 @@
 //! triptape edit --db trip.db [--project ID] [--include REF...] [--exclude REF...] [--uninclude REF...] [--unexclude REF...]
 //!                [--solo REF...] [--unsolo REF...] [--live REF...] [--unlive REF...] [--join REF REF]... [--unjoin REF...] [--caption REF TEXT]... [--cover REF[@PCT]...] [--uncover REF...] [--hide-caption REF...] [--crop REF X Y]... [--uncrop REF...] [--frame REF X Y W H]... [--unframe REF...] [--book REF...] [--unbook REF...] [--closing REF] [--no-closing] [--feature REF...] [--whole REF...] [--row REF...] [--page-caption REF...] [--own-page REF...] [--hide-city REF...] [--book-after REF ANCHOR]... [--still VIDEO SECS] [--group REF REF...] [--unfeature|--unwhole|--unrow|--unpage-caption|--unown-page|--unhide-city|--unbook-after|--unstill|--ungroup REF...] [--list]
 //! triptape learn --db trip.db [--project ID] [--show | --backfill | --reset | --apply [--length auto|SECS|10m] [--place-override SPEC]]
-//! triptape export --db trip.db --out /path/to/out [--preset P1|P2] [--pages N] [--home LAT,LON] [--music F]... (repeat or ';'-join for a crossfaded playlist) [--keep-ambience] [--no-live-collages] [--opening-map] [--itinerary itinerary.json] [--map-style parchment|night] [--hop-clips DIR] [--back-cover IMAGE] [--title TEXT] [--title-dates TEXT] [--front-cover IMAGE] [--approved-book BOOK.json] [--resolution 4k|1080p] [--jobs N] [--quiet]
+//! triptape export --db trip.db --out /path/to/out [--preset P1|P2] [--vendor shutterfly|snapfish|mixbook|generic] [--pages N] [--home LAT,LON] [--music F]... (repeat or ';'-join for a crossfaded playlist) [--keep-ambience] [--no-live-collages] [--opening-map] [--itinerary itinerary.json] [--map-style parchment|night] [--hop-clips DIR] [--back-cover IMAGE] [--title TEXT] [--title-dates TEXT] [--front-cover IMAGE] [--approved-book BOOK.json] [--resolution 4k|1080p] [--jobs N] [--quiet]
 //!                 [--segment-cache DIR | --no-segment-cache] [--segment-cache-max SIZE] [--segment-cache-min-free SIZE] [--chunk-cache-max SIZE] [--work-dir DIR] [--draft]
 //! triptape cache stats|clear [--segment-cache DIR] [--chunk-cache-max SIZE]
 //! triptape pick --db trip.db --out /path/to/new-folder [--count 800] [--project ID] [--stills-only]
@@ -71,7 +71,7 @@ use triptape_media::{
     export::ExportOptions,
     ffmpeg, parchment,
     progress::{ConsoleProgress, Progress},
-    render_book::BookPreset,
+    render_book::{BookPreset, BookVendor},
     render_video::MapStyle,
     resolution::Resolution,
     segment_cache::{self, SegmentCacheConfig},
@@ -763,6 +763,9 @@ fn export_cmd(flags: &HashMap<String, String>) {
     let out = need(flags, "out");
     let preset = BookPreset::from_flag(&flag_or(flags, "preset", "P1"))
         .unwrap_or_else(|| die("preset", "want P1|P2"));
+    // The print service sets the book's safe zone and page limit.
+    let book_vendor = BookVendor::from_flag(&flag_or(flags, "vendor", "generic"))
+        .unwrap_or_else(|| die("vendor", "want shutterfly|snapfish|mixbook|generic"));
     // Book page cap (vendors differ: Shutterfly 111, Snapfish 150, Mixbook
     // 400); omitted keeps the preset default. Checked before any rendering.
     let book_max_pages = flags.get("pages").map(|v| {
@@ -770,6 +773,16 @@ fn export_cmd(flags: &HashMap<String, String>) {
             .trim()
             .parse()
             .unwrap_or_else(|_| die("--pages", "want a whole number of pages"));
+        if n > book_vendor.max_pages() {
+            die(
+                "--pages",
+                format!(
+                    "{} binds at most {} pages",
+                    book_vendor.name(),
+                    book_vendor.max_pages()
+                ),
+            );
+        }
         preset
             .page_cap(Some(n))
             .unwrap_or_else(|e| die("--pages", e))
@@ -931,6 +944,7 @@ fn export_cmd(flags: &HashMap<String, String>) {
         &ExportOptions {
             preset,
             book_max_pages,
+            book_vendor,
             trip_name,
             title_dates,
             typst_bin,

@@ -25,6 +25,9 @@ pub struct ExportOptions {
     pub preset: render_book::BookPreset,
     /// Book page cap; `None` keeps the preset's default max.
     pub book_max_pages: Option<usize>,
+    /// The print service the book is made for: its safe zone and page
+    /// limit.
+    pub book_vendor: render_book::BookVendor,
     pub trip_name: String,
     /// The owner's date line for the film's title card; `None` works it
     /// out from the photos.
@@ -1280,6 +1283,7 @@ fn export_inner(
             &staged_book,
             &BookOptions {
                 preset: opts.preset,
+                vendor: opts.book_vendor,
                 trip_name: opts.trip_name.clone(),
                 typst_bin: opts.typst_bin.clone(),
                 ffmpeg_bin: caps.ffmpeg_bin.clone(),
@@ -1853,6 +1857,7 @@ mod tests {
             &ExportOptions {
                 preset: render_book::BookPreset::P1,
                 book_max_pages: None,
+                book_vendor: render_book::BookVendor::Generic,
                 trip_name: "Trip".into(),
                 title_dates: None,
                 typst_bin: "typst".into(),
@@ -1919,6 +1924,7 @@ mod tests {
         let opts = ExportOptions {
             preset: render_book::BookPreset::P1,
             book_max_pages: None,
+            book_vendor: render_book::BookVendor::Generic,
             trip_name: "t".into(),
             title_dates: None,
             typst_bin: "typst".into(),
