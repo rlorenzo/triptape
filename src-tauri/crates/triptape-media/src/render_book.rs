@@ -1028,6 +1028,10 @@ pub struct BookOptions {
     /// The owner's own front-cover picture (the titled route map): the
     /// photo mosaic then moves to the back cover, as sights without people.
     pub front_cover_image: Option<PathBuf>,
+    /// Run the covers' pictures (the owner's own, the sights mosaic) to the
+    /// edge of the cover, with no frame around them: the owner then
+    /// accepts that the wrap and trim take a little of the picture itself.
+    pub cover_bleed: bool,
     /// The photos of a book the owner approved page by page (asset ids):
     /// when set, the pages print only these and the owner's pins, so an
     /// edit to one page no longer reshuffles the automatic picks on the
@@ -1865,12 +1869,27 @@ pub fn render_book(
     // Covers are drawn inside the cover safe margin, then framed out to
     // the full page: the board wrap and trim take only that frame.
     let (inner, margin) = cover_inner((tw, th), safe);
+    // A picture (the owner's own, the sights mosaic) fills the whole cover
+    // when the owner asks: it has no words for the trim to take. The
+    // titled collage and the titled route map keep the frame.
+    let (pic_inner, pic_margin) = if opts.cover_bleed {
+        ((tw, th), 0)
+    } else {
+        (inner, margin)
+    };
+    let picture_covers = opts.front_cover_image.is_some() || opts.back_cover_image.is_some();
+    if opts.cover_bleed && picture_covers {
+        fallbacks.push(format!(
+            "cover pictures run to the edge, as asked: the cover's wrap and trim take up to {:.2} in of each side",
+            safe.cover_in
+        ));
+    }
     let (cover_tiles, cover, cover_art) = match &opts.front_cover_image {
         // The owner's picture on the front.
         Some(front) => (
             vec![],
-            image_cover(front, inner, &cover_jpg, &mut fallbacks)
-                .and_then(|c| frame_cover(&c, (tw, th), margin, true, &mut fallbacks)),
+            image_cover(front, pic_inner, &cover_jpg, &mut fallbacks)
+                .and_then(|c| frame_cover(&c, (tw, th), pic_margin, true, &mut fallbacks)),
             CoverArt::OwnerPicture,
         ),
         None => {
@@ -1903,17 +1922,23 @@ pub fn render_book(
             let back = draw_sights_mosaic(
                 &unprinted,
                 &sights,
-                inner,
+                pic_inner,
                 &fit,
                 &back_cover_jpg,
                 &mut fallbacks,
             )
-            .and_then(|c| frame_cover(&c, (tw, th), margin, false, &mut fallbacks));
+            .and_then(|c| frame_cover(&c, (tw, th), pic_margin, false, &mut fallbacks));
             (back, CoverArt::Sights)
         } else {
             // The owner's own back, else the route map.
-            let back = make_back_cover(opts, inner, &back_cover_jpg, &mut fallbacks)
-                .and_then(|c| frame_cover(&c, (tw, th), margin, true, &mut fallbacks));
+            // The owner's own back may fill the cover; the titled map may not.
+            let (size, m) = if opts.back_cover_image.is_some() {
+                (pic_inner, pic_margin)
+            } else {
+                (inner, margin)
+            };
+            let back = make_back_cover(opts, size, &back_cover_jpg, &mut fallbacks)
+                .and_then(|c| frame_cover(&c, (tw, th), m, true, &mut fallbacks));
             let art = if opts.back_cover_image.is_some() {
                 CoverArt::OwnerPicture
             } else {
@@ -2242,7 +2267,11 @@ pub fn render_book(
     if !blocks.is_empty() {
         let msg = blocks
             .iter()
-            .map(|b| b.message.clone())
+            .map(|b| match b.page {
+                // Which page: the owner cannot fix a photo they cannot find.
+                Some(page) => format!("page {page}: {}", b.message),
+                None => b.message.clone(),
+            })
             .collect::<Vec<_>>()
             .join("; ");
         return Err(crate::MediaError::Preflight(msg));
@@ -4341,8 +4370,13 @@ fn framed_cover(inner: &RgbImage, (tw, th): (u32, u32), margin: u32, blur: bool)
     canvas
 }
 
-/// Most tiles the sights mosaic holds (four by four).
-const SIGHT_TILES: usize = 16;
+/// The square grids the sights mosaic draws, by tiles a side, biggest
+/// first: as many sights as the owner pins or the trip offers, up to six
+/// by six.
+const SIGHT_GRIDS: [u32; 5] = [6, 5, 4, 3, 2];
+
+/// Most tiles the sights mosaic holds (six by six).
+const SIGHT_TILES: usize = 36;
 
 /// Close-ups of the trip's sights for the back cover, in trip order: the
 /// owner's cover pins first, the tiles left over filled with photos with no
@@ -4383,13 +4417,14 @@ fn sight_picks(photos: &[&BookPhoto]) -> Vec<usize> {
     }
     let mut extra: Vec<usize> = best.into_values().collect();
     extra.sort_by(|&a, &b| photos[b].score.total_cmp(&photos[a].score));
-    // Cut to the square grid the mosaic draws (16, 9 or 4 tiles) before
+    // Cut to the square grid the mosaic draws (see [`SIGHT_GRIDS`]) before
     // putting the picks in trip order, so what falls off is the
     // lowest-scored extra, not whatever came last in the trip. Under four
     // the count stands, for the mosaic's "too few sights" note.
     let total = pinned.len() + extra.len();
-    let target = [SIGHT_TILES, 9, 4]
+    let target = SIGHT_GRIDS
         .into_iter()
+        .map(|c| (c * c) as usize)
         .find(|&n| total >= n)
         .unwrap_or(total);
     pinned.truncate(target);
@@ -4412,8 +4447,8 @@ fn draw_sights_mosaic(
     fallbacks: &mut Vec<String>,
 ) -> Option<PathBuf> {
     let _ = std::fs::remove_file(out);
-    // The biggest square grid the sights fill: 16, 9 or 4 tiles.
-    let Some(cols) = [4u32, 3, 2]
+    // The biggest square grid the sights fill.
+    let Some(cols) = SIGHT_GRIDS
         .into_iter()
         .find(|&c| picks.len() >= (c * c) as usize)
     else {
@@ -5277,6 +5312,7 @@ mod tests {
             journey: None,
             back_cover_image: None,
             front_cover_image: None,
+            cover_bleed: false,
             approved: None,
         }
     }
@@ -6911,6 +6947,11 @@ mod tests {
         assert_eq!(framed.get_pixel(m, m).0, [200, 10, 10]);
         // Tiny test canvases keep most of their area.
         assert_eq!(cover_inner((100, 100), safe).1, 12);
+        // No margin (the owner's `cover_bleed`): the picture is the cover.
+        let full = solid(3600, 3600, Rgb([200, 10, 10]));
+        let bled = framed_cover(&full, (3600, 3600), 0, true);
+        assert_eq!(bled.get_pixel(0, 0).0, [200, 10, 10]);
+        assert_eq!(bled.get_pixel(3599, 3599).0, [200, 10, 10]);
     }
 
     #[test]
