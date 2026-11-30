@@ -477,20 +477,26 @@ fn merge_where(units: Vec<Unit>, join: impl Fn(&Unit, &Unit) -> bool) -> Vec<Uni
 fn gather_moments(units: Vec<Unit>) -> Vec<Unit> {
     let mut out: Vec<Unit> = vec![];
     let mut moments_at: HashMap<(i16, i8), usize> = HashMap::new();
+    // The quarter of the unit before, when that one was small too.
+    let mut small_before: Option<(i16, i8)> = None;
     for u in units {
         if !u.small() {
+            small_before = None;
             out.push(u);
             continue;
         }
-        match moments_at.get(&u.quarter()) {
-            // Straight after it, nothing between: one longer stretch.
-            Some(&at) if at + 1 == out.len() => out[at].absorb(&u),
+        let quarter = u.quarter();
+        match moments_at.get(&quarter) {
+            // Straight after the quarter's last small day, no event
+            // between: one longer stretch.
+            Some(&at) if small_before == Some(quarter) => out[at].absorb(&u),
             Some(&at) => out[at].gather(&u),
             None => {
-                moments_at.insert(u.quarter(), out.len());
+                moments_at.insert(quarter, out.len());
                 out.push(Unit { moments: true, ..u });
             }
         }
+        small_before = Some(quarter);
     }
     out
 }
@@ -736,6 +742,7 @@ mod tests {
         assets.extend(shots("c4", date(2026, 3, 3), 10, Some(PORT)));
         // Home the day after next: not the trip's last day.
         assets.extend(shots("h4", date(2026, 3, 5), 4, Some(HOME)));
+        assets.extend(shots("h6", date(2026, 3, 7), 2, Some(HOME)));
         // A day at a park, then a party and the morning after at home.
         assets.extend(shots("p", date(2026, 3, 9), 40, Some(PARK)));
         assets.extend(shots("b1", date(2026, 8, 9), 80, Some(HOME)));
@@ -746,7 +753,7 @@ mod tests {
             dates(&ev),
             [
                 // One quarter's small days, the cruise between them.
-                vec!["2026-01-05/2026-01-21", "2026-03-05"],
+                vec!["2026-01-05/2026-01-21", "2026-03-05/2026-03-07"],
                 vec!["2026-02-27/2026-03-03"],
                 vec!["2026-03-09"],
                 vec!["2026-08-09/2026-08-10"],
