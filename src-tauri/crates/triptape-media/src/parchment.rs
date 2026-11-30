@@ -541,32 +541,26 @@ fn sampled(pts: &[P]) -> Vec<P> {
 /// leader line.
 const LEADER_MIN: f64 = 24.0;
 
-/// The leader from `pin` to the nearest edge of `rect`: its two ends, or
-/// `None` when the box sits close enough to need none.
-fn leader(pin: P, rect: Rect) -> Option<(P, P)> {
+/// Where the leader from `pin` meets the nearest edge of `rect`, or `None`
+/// when the box sits close enough to need none.
+fn leader(pin: P, rect: Rect) -> Option<P> {
     let edge = (pin.0.clamp(rect.0, rect.2), pin.1.clamp(rect.1, rect.3));
-    ((edge.0 - pin.0).hypot(edge.1 - pin.1) > LEADER_MIN).then_some((pin, edge))
+    ((edge.0 - pin.0).hypot(edge.1 - pin.1) > LEADER_MIN).then_some(edge)
 }
 
 /// How many of the `taken` boxes the leader from `pin` to `rect` runs
 /// through. The start of the line, on the pin's own box, is not counted.
 fn leader_crossings(pin: P, rect: Rect, taken: &[Rect]) -> usize {
-    let Some((a, b)) = leader(pin, rect) else {
+    let Some(edge) = leader(pin, rect) else {
         return 0;
     };
-    let len = (b.0 - a.0).hypot(b.1 - a.1);
-    let on_line: Vec<P> = (0..=(len / 3.0) as u32)
-        .map(|i| f64::from(i) * 3.0)
-        .filter(|&d| d > LEADER_MIN / 2.0)
-        .map(|d| (a.0 + (b.0 - a.0) * d / len, a.1 + (b.1 - a.1) * d / len))
-        .collect();
+    let on_line = sampled(&[pin, edge]);
+    let holds = |t: &Rect, p: &P| p.0 > t.0 && p.0 < t.2 && p.1 > t.1 && p.1 < t.3;
     taken
         .iter()
-        .filter(|t| {
-            on_line
-                .iter()
-                .any(|p| p.0 > t.0 && p.0 < t.2 && p.1 > t.1 && p.1 < t.3)
-        })
+        // The pin's own box, where the line starts, is not a crossing.
+        .filter(|t| !holds(t, &pin))
+        .filter(|t| on_line.iter().any(|p| holds(t, p)))
         .count()
 }
 
@@ -1365,13 +1359,14 @@ pub fn render_overview(
     let anchors: Vec<P> = journey.nodes.iter().map(|n| view.xy(n.pos)).collect();
     // Plaques keep clear of the banner, the compass and every pin.
     let mut taken: Vec<Rect> = vec![(frame.0 - 160.0, frame.1 - 175.0, frame.0, frame.1)];
-    let mut over = String::new();
+    // Leaders go under every plaque, the title's too.
+    let (mut leaders, mut plaques) = (String::new(), String::new());
     if let Some(title) = title {
         let (tw, th) = plaque_size(title, title_size);
         let (x, y) = ((frame.0 - tw) / 2.0, 34.0);
         taken.push((x, y, x + tw, y + th));
         let _ = write!(
-            over,
+            plaques,
             "<g transform='translate({x:.1},{y:.1})'>{}</g>",
             plaque_svg(title, title_size)
         );
@@ -1395,7 +1390,6 @@ pub fn render_overview(
         let (x, y) = anchors[i];
         (x - 9.0, y - 9.0, x + 9.0, y + 9.0)
     }));
-    let (mut leaders, mut plaques) = (String::new(), String::new());
     for (i, text) in &named {
         let (ax, ay) = anchors[*i];
         let (lw, lh) = plaque_size(text, label_size);
@@ -1420,13 +1414,13 @@ pub fn render_overview(
         taken.push(plaque);
         // A plaque set away from its pin is tied back with a leader, drawn
         // under every plaque; later plaques keep off it like off the route.
-        if let Some((pin, edge)) = leader((ax, ay), plaque) {
+        if let Some(edge) = leader((ax, ay), plaque) {
             let _ = write!(
                 leaders,
-                "<line x1='{:.1}' y1='{:.1}' x2='{:.1}' y2='{:.1}' stroke='#4a2f14' stroke-width='1.4'/>",
-                pin.0, pin.1, edge.0, edge.1
+                "<line x1='{ax:.1}' y1='{ay:.1}' x2='{:.1}' y2='{:.1}' stroke='#4a2f14' stroke-width='1.4'/>",
+                edge.0, edge.1
             );
-            ink.extend(sampled(&[pin, edge]));
+            ink.extend(sampled(&[(ax, ay), edge]));
         }
         let _ = write!(
             plaques,
@@ -1435,8 +1429,7 @@ pub fn render_overview(
             plaque_svg(text, label_size)
         );
     }
-    over += &leaders;
-    over += &plaques;
+    let over = leaders + &plaques;
     Ok(flatten(rasterize(
         typst_bin,
         &sheet_svg(&view, &under, &over),
@@ -1552,6 +1545,12 @@ mod tests {
         assert_eq!(
             leader_crossings(pin, (200.0, 200.0, 300.0, 230.0), &between),
             1
+        );
+        // A box beside its pin needs no leader, so nothing is crossed.
+        assert_eq!(leader(pin, (50.0, 200.0, 150.0, 230.0)), None);
+        assert_eq!(
+            leader_crossings(pin, (50.0, 200.0, 150.0, 230.0), &between),
+            0
         );
         assert_eq!(
             pick_spot(&far, (100.0, 30.0), frame, 26.0, &between, &[], None),
