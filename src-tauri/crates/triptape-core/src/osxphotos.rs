@@ -110,31 +110,26 @@ impl OsxPhotosIndex {
 /// export sorted into dated subfolders keeps the database at its top.
 const EXPORT_DB_DEPTH: usize = 3;
 
+/// The folders an export database for `a` may be in, nearest first.
+fn export_dirs(a: &crate::types::Asset) -> impl Iterator<Item = &Path> {
+    a.path.ancestors().skip(1).take(EXPORT_DB_DEPTH)
+}
+
 /// Each asset's album names, by asset id, from the osxphotos export
 /// database of the folder it was exported into. Assets outside an export,
 /// or in no album, are left out.
 pub fn albums_of(assets: &[crate::types::Asset]) -> HashMap<String, Vec<String>> {
-    let dirs_of = |a: &crate::types::Asset| {
-        a.path
-            .ancestors()
-            .skip(1)
-            .take(EXPORT_DB_DEPTH)
-            .map(Path::to_path_buf)
-            .collect::<Vec<_>>()
-    };
     // Each folder's database is read once, however many photos it holds.
     let mut indexes: HashMap<PathBuf, Option<OsxPhotosIndex>> = HashMap::new();
-    for dir in assets.iter().flat_map(dirs_of) {
-        indexes
-            .entry(dir)
-            .or_insert_with_key(|dir| OsxPhotosIndex::load(dir));
+    for dir in assets.iter().flat_map(export_dirs) {
+        if !indexes.contains_key(dir) {
+            indexes.insert(dir.to_path_buf(), OsxPhotosIndex::load(dir));
+        }
     }
     assets
         .iter()
         .filter_map(|a| {
-            let entry = dirs_of(a)
-                .iter()
-                .find_map(|dir| indexes.get(dir)?.as_ref()?.get(&a.path))?;
+            let entry = export_dirs(a).find_map(|dir| indexes.get(dir)?.as_ref()?.get(&a.path))?;
             (!entry.albums.is_empty()).then(|| (a.id.clone(), entry.albums.clone()))
         })
         .collect()

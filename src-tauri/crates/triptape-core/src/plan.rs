@@ -2408,16 +2408,35 @@ pub(crate) fn medoid(gps: &[(f64, f64)]) -> Option<(f64, f64)> {
 /// November 3, 2026`, or `December 28, 2026 – January 4, 2027`.
 pub fn date_range_label(start: jiff::civil::Date, end: jiff::civil::Date) -> String {
     let (a, b) = (start.min(end), start.max(end));
-    let md = |d: jiff::civil::Date| d.strftime("%B %-d").to_string();
-    if a == b {
-        format!("{}, {}", md(a), a.year())
-    } else if a.year() != b.year() {
-        format!("{}, {} \u{2013} {}, {}", md(a), a.year(), md(b), b.year())
-    } else if a.month() != b.month() {
-        format!("{} \u{2013} {}, {}", md(a), md(b), b.year())
+    if a.year() != b.year() {
+        format!(
+            "{}, {} \u{2013} {}, {}",
+            month_day(a),
+            a.year(),
+            month_day(b),
+            b.year()
+        )
     } else {
-        format!("{}\u{2013}{}, {}", md(a), b.day(), b.year())
+        format!("{}, {}", days_label(a, b), b.year())
     }
+}
+
+/// [`date_range_label`] without the year: `August 9`, `August 9–11` or
+/// `February 27 – March 4`.
+pub fn days_label(start: jiff::civil::Date, end: jiff::civil::Date) -> String {
+    let (a, b) = (start.min(end), start.max(end));
+    if a == b {
+        month_day(a)
+    } else if (a.year(), a.month()) == (b.year(), b.month()) {
+        format!("{}\u{2013}{}", month_day(a), b.day())
+    } else {
+        format!("{} \u{2013} {}", month_day(a), month_day(b))
+    }
+}
+
+/// `August 9`.
+fn month_day(d: jiff::civil::Date) -> String {
+    d.strftime("%B %-d").to_string()
 }
 
 /// 1-based trip day of local date `d` when the trip starts on `start`
@@ -3981,6 +4000,16 @@ mod tests {
             date_range_label(d(2026, 7, 4), d(2026, 7, 4)),
             "July 4, 2026"
         );
+        assert_eq!(
+            days_label(d(2026, 10, 3), d(2026, 10, 30)),
+            "October 3\u{2013}30"
+        );
+        assert_eq!(
+            days_label(d(2026, 11, 3), d(2026, 10, 28)),
+            "October 28 \u{2013} November 3",
+            "either order"
+        );
+        assert_eq!(days_label(d(2026, 7, 4), d(2026, 7, 4)), "July 4");
     }
 
     #[test]

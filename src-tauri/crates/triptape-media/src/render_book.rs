@@ -1492,10 +1492,10 @@ fn weighted_quotas(sizes: &[usize], weights: &[f32], slots: usize) -> Vec<usize>
     let mut left = slots.saturating_sub(quotas.iter().sum());
     while left > 0 {
         let open: Vec<usize> = (0..sizes.len()).filter(|&i| quotas[i] < sizes[i]).collect();
-        let total: f64 = open.iter().map(|&i| f64::from(weights[i].max(0.0))).sum();
         if open.is_empty() {
             break;
         }
+        let total: f64 = open.iter().map(|&i| f64::from(weights[i].max(0.0))).sum();
         let mut given = 0;
         if total > 0.0 {
             for &i in &open {
@@ -2487,7 +2487,7 @@ fn event_lines(title: Option<String>, caps: Vec<String>) -> Vec<String> {
     let Some(title) = title else {
         return caps;
     };
-    match title.split_once(" — ") {
+    match title.split_once(triptape_core::events::HEADING_SEP) {
         Some((dates, name)) => {
             let mut lines = titled(Some(name.to_string()), caps);
             lines.insert(1, dates.to_string());

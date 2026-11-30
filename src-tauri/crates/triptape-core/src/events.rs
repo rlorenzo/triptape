@@ -25,7 +25,7 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::geo::haversine_m;
-use crate::itinerary::asset_day;
+use crate::itinerary::{asset_day, parse_date};
 use crate::types::{Asset, AssetKind};
 
 /// One section of the book: every photo taken on its `dates`.
@@ -57,10 +57,6 @@ pub struct Events {
     /// date order; built by [`Events::validate`].
     #[serde(skip)]
     spans: Vec<(Date, Date, usize)>,
-}
-
-fn parse_date(s: &str) -> Result<Date, String> {
-    Date::strptime("%Y-%m-%d", s.trim()).map_err(|_| format!("bad date {s:?} (want YYYY-MM-DD)"))
 }
 
 /// A `dates` entry as (first day, last day).
@@ -110,6 +106,15 @@ impl Events {
         Ok(ev)
     }
 
+    /// Event `i` as an error message names it: its name, else its place
+    /// in the file (`event 2`).
+    fn label(&self, i: usize) -> String {
+        match self.events[i].name.trim() {
+            "" => format!("event {}", i + 1),
+            name => name.to_string(),
+        }
+    }
+
     /// Dated, weighted events that share no day.
     fn validate(&mut self) -> Result<(), String> {
         if self.events.is_empty() {
@@ -117,10 +122,7 @@ impl Events {
         }
         let mut spans: Vec<(Date, Date, usize)> = vec![];
         for (i, e) in self.events.iter().enumerate() {
-            let label = match e.name.trim() {
-                "" => format!("event {}", i + 1),
-                name => name.to_string(),
-            };
+            let label = self.label(i);
             if e.dates.is_empty() {
                 return Err(format!("events: {label} has no dates"));
             }
@@ -134,15 +136,11 @@ impl Events {
         }
         spans.sort_unstable();
         if let Some(w) = spans.windows(2).find(|w| w[1].0 <= w[0].1) {
-            let name = |i: usize| match self.events[i].name.trim() {
-                "" => format!("event {}", i + 1),
-                name => name.to_string(),
-            };
             return Err(format!(
                 "events: {} is in both {} and {} (events share no day)",
                 w[1].0,
-                name(w[0].2),
-                name(w[1].2)
+                self.label(w[0].2),
+                self.label(w[1].2)
             ));
         }
         self.spans = spans;
@@ -188,16 +186,21 @@ impl Events {
     /// Event `i`'s heading: its dates, then its name (`August 9–11 —
     /// Lana's birthday`); the dates alone when it has no name. The year is
     /// left to the cover unless the events span more than one.
-    pub fn heading(&self, i: usize) -> Option<String> {
+    pub fn heading(&self, i: usize) -> String {
         let spans = self.spans_of(i);
         let with_year = self.whole_span().is_some_and(|(a, b)| a.year() != b.year());
-        let dates = dates_label(&spans, with_year)?;
-        Some(match self.events.get(i)?.name.trim() {
+        // Never empty: `validate` gives every event a stretch.
+        let dates = dates_label(&spans, with_year).unwrap_or_default();
+        match self.events[i].name.trim() {
             "" => dates,
-            name => format!("{dates} \u{2014} {name}"),
-        })
+            name => format!("{dates}{HEADING_SEP}{name}"),
+        }
     }
 }
+
+/// What parts an event heading's dates from its name; the book splits a
+/// heading here to set the name and the dates on lines of their own.
+pub const HEADING_SEP: &str = " \u{2014} ";
 
 /// The most separate dates a heading spells out before it gives only the
 /// months they span.
@@ -235,15 +238,9 @@ fn dates_label(spans: &[(Date, Date)], with_year: bool) -> Option<String> {
 /// after each date when `with_year`.
 fn days_label(from: Date, to: Date, with_year: bool) -> String {
     if with_year {
-        return crate::plan::date_range_label(from, to);
-    }
-    let md = |d: Date| d.strftime("%B %-d").to_string();
-    if from == to {
-        md(from)
-    } else if from.month() == to.month() {
-        format!("{}\u{2013}{}", md(from), to.day())
+        crate::plan::date_range_label(from, to)
     } else {
-        format!("{} \u{2013} {}", md(from), md(to))
+        crate::plan::days_label(from, to)
     }
 }
 
@@ -498,6 +495,18 @@ fn gather_moments(units: Vec<Unit>) -> Vec<Unit> {
     out
 }
 
+/// A fix rounded to 0.0001° (about 10 m): shots this close share a place
+/// name.
+fn spot((lat, lon): (f64, f64)) -> (i64, i64) {
+    ((lat * 1e4).round() as i64, (lon * 1e4).round() as i64)
+}
+
+/// The attraction at `gps`, else its city without the country.
+fn place_name(gps: (f64, f64)) -> Option<String> {
+    crate::geo::attraction_within(gps, crate::places::PLACE_RADIUS_M)
+        .or_else(|| crate::geo::city_name(gps).map(|c| crate::geo::without_country(&c).to_string()))
+}
+
 /// A first events file from the scanned photos, for a book of `pages`
 /// pages. `albums` holds each photo's album names by asset id (empty when
 /// unknown); `home` is where the owner lives, guessed from the photos when
@@ -521,6 +530,9 @@ pub fn draft(
     pages: usize,
 ) -> Option<Events> {
     let mut by_day: BTreeMap<Date, Unit> = BTreeMap::new();
+    // Each spot's place name, looked up once: both lookups scan a whole
+    // gazetteer, and a year's photos come from a few hundred spots.
+    let mut place_at: HashMap<(i64, i64), Option<String>> = HashMap::new();
     for a in assets.iter().filter(|a| a.kind != AssetKind::Video) {
         let Some(day) = asset_day(a) else { continue };
         let u = by_day.entry(day).or_insert_with(|| Unit::day(day));
@@ -529,8 +541,11 @@ pub fn draft(
         for album in albums.get(&a.id).into_iter().flatten() {
             *u.albums.entry(album.clone()).or_default() += 1;
         }
-        let place = crate::places::photo_attraction(a).or_else(|| {
-            crate::geo::city_name(a.gps?).map(|c| crate::geo::without_country(&c).to_string())
+        let place = a.gps.and_then(|gps| {
+            place_at
+                .entry(spot(gps))
+                .or_insert_with(|| place_name(gps))
+                .clone()
         });
         if let Some(place) = place {
             *u.places.entry(place).or_default() += 1;
@@ -624,7 +639,7 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let heading = |i| ev.heading(i).unwrap();
+        let heading = |i| ev.heading(i);
         assert_eq!(heading(0), "February 27 \u{2013} March 4 \u{2014} Cruise");
         assert_eq!(
             heading(1),
@@ -645,10 +660,7 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        assert_eq!(
-            ev.heading(0).unwrap(),
-            "December 25, 2025 \u{2014} Christmas"
-        );
+        assert_eq!(ev.heading(0), "December 25, 2025 \u{2014} Christmas");
         assert_eq!(ev.date_line().unwrap(), "2025\u{2013}2026");
     }
 

@@ -105,14 +105,14 @@ fn home_bases_of(visits: &HashMap<(jiff::civil::Date, &str), usize>) -> HashSet<
         }
     }
     days.into_iter()
-        .filter(|(_, days)| longest_stay(days.clone()) >= HOME_BASE_DAYS)
-        .map(|(poi, _)| poi.to_string())
+        .filter_map(|(poi, mut days)| (longest_stay(&mut days) >= HOME_BASE_DAYS).then_some(poi))
+        .map(str::to_string)
         .collect()
 }
 
 /// The most of `days` that fall in one stay: each at most
 /// [`HOME_BASE_GAP_DAYS`] after the one before.
-fn longest_stay(mut days: Vec<jiff::civil::Date>) -> usize {
+fn longest_stay(days: &mut [jiff::civil::Date]) -> usize {
     days.sort_unstable();
     let (mut best, mut run) = (0, 0);
     for (i, d) in days.iter().enumerate() {

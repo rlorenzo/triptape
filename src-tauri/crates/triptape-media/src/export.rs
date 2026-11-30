@@ -1112,15 +1112,16 @@ fn export_inner(
                     && in_book_flow(&chapter_of, &a.id)
             })
         {
-            let event = opts
-                .events
-                .as_ref()
-                .map(|ev| asset_day(a).and_then(|d| ev.index_of(d)));
-            if event == Some(None) {
-                outside_events += 1;
-                continue;
-            }
-            let event = event.flatten();
+            let event = match &opts.events {
+                Some(ev) => match asset_day(a).and_then(|d| ev.index_of(d)) {
+                    None => {
+                        outside_events += 1;
+                        continue;
+                    }
+                    found => found,
+                },
+                None => None,
+            };
             if let Err(reason) = verify_source(&asset_snapshot(a), &a.path) {
                 report.fallbacks.push(format!("book: {reason}; skipped"));
                 continue;
@@ -1274,7 +1275,7 @@ fn export_inner(
         let event_titles: Option<Vec<String>> = opts
             .events
             .as_ref()
-            .map(|ev| (0..ev.events.len()).filter_map(|i| ev.heading(i)).collect());
+            .map(|ev| (0..ev.events.len()).map(|i| ev.heading(i)).collect());
         let chapter_titles: Vec<String> = plan
             .chapters
             .iter()

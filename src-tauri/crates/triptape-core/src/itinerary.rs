@@ -184,7 +184,7 @@ pub struct DayLabel {
     pub on_ship: bool,
 }
 
-fn parse_date(s: &str) -> Result<NaiveDate, String> {
+pub(crate) fn parse_date(s: &str) -> Result<NaiveDate, String> {
     NaiveDate::strptime("%Y-%m-%d", s.trim())
         .map_err(|_| format!("bad date {s:?} (want YYYY-MM-DD)"))
 }

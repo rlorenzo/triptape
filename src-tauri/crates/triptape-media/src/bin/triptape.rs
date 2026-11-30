@@ -2314,9 +2314,6 @@ fn pick_cmd(flags: &HashMap<String, String>) {
     }
 }
 
-/// `maps`: the itinerary's parchment travel maps on their own, to look at
-/// before a full export: a clip per hop (`hop-01.mp4`...), the whole route
-/// at film size (`route.png`) and at a book page's size (`back-cover.jpg`).
 /// Pages the events draft plans for when `--pages` is left out: the
 /// landscape book's default.
 const DEFAULT_EVENT_PAGES: usize = 60;
@@ -2376,7 +2373,7 @@ fn events_cmd(flags: &HashMap<String, String>) {
             "{:>5} pages  {:>5} photos  {}",
             e.pages,
             photos_in[i],
-            events.heading(i).unwrap_or_else(|| e.name.clone())
+            events.heading(i)
         );
     }
     println!(
@@ -2387,6 +2384,9 @@ fn events_cmd(flags: &HashMap<String, String>) {
     );
 }
 
+/// `maps`: the itinerary's parchment travel maps on their own, to look at
+/// before a full export: a clip per hop (`hop-01.mp4`...), the whole route
+/// at film size (`route.png`) and at a book page's size (`back-cover.jpg`).
 fn maps_cmd(flags: &HashMap<String, String>) {
     let out = need(flags, "out");
     let itinerary = load_itinerary(flags).unwrap_or_else(|| die("maps", "--itinerary is required"));
