@@ -537,12 +537,55 @@ fn sampled(pts: &[P]) -> Vec<P> {
     out
 }
 
+/// A box set farther than this from its pin is tied back to it with a
+/// leader line.
+const LEADER_MIN: f64 = 24.0;
+
+/// The leader from `pin` to the nearest edge of `rect`: its two ends, or
+/// `None` when the box sits close enough to need none.
+fn leader(pin: P, rect: Rect) -> Option<(P, P)> {
+    let edge = (pin.0.clamp(rect.0, rect.2), pin.1.clamp(rect.1, rect.3));
+    ((edge.0 - pin.0).hypot(edge.1 - pin.1) > LEADER_MIN).then_some((pin, edge))
+}
+
+/// How many of the `taken` boxes the leader from `pin` to `rect` runs
+/// through. The start of the line, on the pin's own box, is not counted.
+fn leader_crossings(pin: P, rect: Rect, taken: &[Rect]) -> usize {
+    let Some((a, b)) = leader(pin, rect) else {
+        return 0;
+    };
+    let len = (b.0 - a.0).hypot(b.1 - a.1);
+    let on_line: Vec<P> = (0..=(len / 3.0) as u32)
+        .map(|i| f64::from(i) * 3.0)
+        .filter(|&d| d > LEADER_MIN / 2.0)
+        .map(|d| (a.0 + (b.0 - a.0) * d / len, a.1 + (b.1 - a.1) * d / len))
+        .collect();
+    taken
+        .iter()
+        .filter(|t| {
+            on_line
+                .iter()
+                .any(|p| p.0 > t.0 && p.0 < t.2 && p.1 > t.1 && p.1 < t.3)
+        })
+        .count()
+}
+
 /// The top-left corner for a `size` box: the candidate that stays inside
 /// the frame (by `margin`), clear of `taken`, and covers the least of the
-/// `ink` points. Earlier candidates win ties. With no candidate that
-/// fits, the first one pulled into the frame.
-fn pick_spot(candidates: &[P], size: P, frame: P, margin: f64, taken: &[Rect], ink: &[P]) -> P {
+/// `ink` points. For a box tied to a `pin`, a spot whose leader runs
+/// through none of the `taken` boxes comes first. Earlier candidates win
+/// ties. With no candidate that fits, the first one pulled into the frame.
+fn pick_spot(
+    candidates: &[P],
+    size: P,
+    frame: P,
+    margin: f64,
+    taken: &[Rect],
+    ink: &[P],
+    pin: Option<P>,
+) -> P {
     let rect = |&(x, y): &P| (x, y, x + size.0, y + size.1);
+    let crossings = |c: &P| pin.map_or(0, |pin| leader_crossings(pin, rect(c), taken));
     let fits = |c: &P| {
         let r = rect(c);
         r.0 >= margin
@@ -562,7 +605,7 @@ fn pick_spot(candidates: &[P], size: P, frame: P, margin: f64, taken: &[Rect], i
         .iter()
         .enumerate()
         .filter(|(_, c)| fits(c))
-        .min_by_key(|(i, c)| (covered(c), *i))
+        .min_by_key(|(i, c)| (crossings(c), covered(c), *i))
         .map_or_else(
             || {
                 let (x, y) = candidates[0];
@@ -1042,7 +1085,7 @@ impl HopScene {
                 (ax - lw / 2.0, ay - 112.0),
                 (ax - lw / 2.0, ay + 60.0),
             ];
-            let spot = pick_spot(&spots, (lw, lh), frame, 30.0, &taken, &ink);
+            let spot = pick_spot(&spots, (lw, lh), frame, 30.0, &taken, &ink, None);
             taken.push((spot.0, spot.1, spot.0 + lw, spot.1 + lh));
             plaque = plaque_sprite(&text, 25.0, spot, "plaque");
         }
@@ -1061,7 +1104,7 @@ impl HopScene {
                     (ax - b - 30.0, ay + 14.0),
                     (ax + 40.0, ay + 14.0),
                 ];
-                let spot = pick_spot(&spots, (b, b), frame, 30.0, &taken, &ink);
+                let spot = pick_spot(&spots, (b, b), frame, 30.0, &taken, &ink, None);
                 taken.push((spot.0, spot.1, spot.0 + b, spot.1 + b));
                 (img, ((spot.0 + b / 2.0) * u, (spot.1 + b / 2.0) * u))
             });
@@ -1084,7 +1127,7 @@ impl HopScene {
                 (sx - tw / 2.0, sy + 44.0),
                 (sx - tw / 2.0, sy - 44.0 - th),
             ];
-            let spot = pick_spot(&spots, (tw, th), frame, 30.0, &taken, &ink);
+            let spot = pick_spot(&spots, (tw, th), frame, 30.0, &taken, &ink, None);
             tag = plaque_sprite(text, 19.0, spot, "tag");
         }
 
@@ -1352,6 +1395,7 @@ pub fn render_overview(
         let (x, y) = anchors[i];
         (x - 9.0, y - 9.0, x + 9.0, y + 9.0)
     }));
+    let (mut leaders, mut plaques) = (String::new(), String::new());
     for (i, text) in &named {
         let (ax, ay) = anchors[*i];
         let (lw, lh) = plaque_size(text, label_size);
@@ -1371,24 +1415,28 @@ pub fn render_overview(
                 ]
             })
             .collect();
-        let (x, y) = pick_spot(&spots, (lw, lh), frame, 26.0, &taken, &ink);
-        taken.push((x, y, x + lw, y + lh));
-        // A plaque set away from its pin is tied back with a leader.
-        let edge = (ax.clamp(x, x + lw), ay.clamp(y, y + lh));
-        if (edge.0 - ax).hypot(edge.1 - ay) > 24.0 {
+        let (x, y) = pick_spot(&spots, (lw, lh), frame, 26.0, &taken, &ink, Some((ax, ay)));
+        let plaque = (x, y, x + lw, y + lh);
+        taken.push(plaque);
+        // A plaque set away from its pin is tied back with a leader, drawn
+        // under every plaque; later plaques keep off it like off the route.
+        if let Some((pin, edge)) = leader((ax, ay), plaque) {
             let _ = write!(
-                over,
-                "<line x1='{ax:.1}' y1='{ay:.1}' x2='{:.1}' y2='{:.1}' stroke='#4a2f14' stroke-width='1.4'/>",
-                edge.0, edge.1
+                leaders,
+                "<line x1='{:.1}' y1='{:.1}' x2='{:.1}' y2='{:.1}' stroke='#4a2f14' stroke-width='1.4'/>",
+                pin.0, pin.1, edge.0, edge.1
             );
+            ink.extend(sampled(&[pin, edge]));
         }
         let _ = write!(
-            over,
+            plaques,
             "<circle cx='{ax:.1}' cy='{ay:.1}' r='6' fill='{RED}' stroke='#f2e3bd' stroke-width='1.8'/>\
              <g transform='translate({x:.1},{y:.1})'>{}</g>",
             plaque_svg(text, label_size)
         );
     }
+    over += &leaders;
+    over += &plaques;
     Ok(flatten(rasterize(
         typst_bin,
         &sheet_svg(&view, &under, &over),
@@ -1488,18 +1536,34 @@ mod tests {
         // The first is outside the margin; the second sits on the line.
         let ink = sampled(&[(100.0, 110.0), (300.0, 110.0)]);
         assert_eq!(
-            pick_spot(&spots, (100.0, 30.0), frame, 26.0, &[], &ink),
+            pick_spot(&spots, (100.0, 30.0), frame, 26.0, &[], &ink, None),
             (200.0, 200.0)
         );
         // With the clear spot taken, the inked one is still better than none.
         let taken = [(190.0, 190.0, 310.0, 240.0)];
         assert_eq!(
-            pick_spot(&spots, (100.0, 30.0), frame, 26.0, &taken, &ink),
+            pick_spot(&spots, (100.0, 30.0), frame, 26.0, &taken, &ink, None),
             (150.0, 100.0)
+        );
+        // A plaque tied to a pin gives up the nearer spot when its leader
+        // would run through another plaque.
+        let (pin, between) = ((40.0, 215.0), [(60.0, 195.0, 140.0, 235.0)]);
+        let far = [(200.0, 200.0), (150.0, 60.0)];
+        assert_eq!(
+            leader_crossings(pin, (200.0, 200.0, 300.0, 230.0), &between),
+            1
+        );
+        assert_eq!(
+            pick_spot(&far, (100.0, 30.0), frame, 26.0, &between, &[], None),
+            (200.0, 200.0)
+        );
+        assert_eq!(
+            pick_spot(&far, (100.0, 30.0), frame, 26.0, &between, &[], Some(pin)),
+            (150.0, 60.0)
         );
         // Nothing fits: the first candidate, pulled inside the margin.
         assert_eq!(
-            pick_spot(&spots[..1], (100.0, 30.0), frame, 26.0, &[], &ink),
+            pick_spot(&spots[..1], (100.0, 30.0), frame, 26.0, &[], &ink, None),
             (26.0, 26.0)
         );
     }
