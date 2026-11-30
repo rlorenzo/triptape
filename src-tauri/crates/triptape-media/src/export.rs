@@ -74,6 +74,9 @@ pub struct ExportOptions {
     /// The owner's own picture for the book's front cover (the sights
     /// mosaic then takes the back).
     pub front_cover: Option<PathBuf>,
+    /// Run the covers' pictures to the edge, with no frame around them
+    /// (see [`BookOptions::cover_bleed`]).
+    pub cover_bleed: bool,
     /// Folder for the film's scratch files (segments, chunks) instead of
     /// `<out>/.work`: see [`scratch_dir`]. `None` keeps them in `<out>/.work`.
     pub work_dir: Option<PathBuf>,
@@ -1354,6 +1357,7 @@ fn export_inner(
                 journey: journey(),
                 back_cover_image: opts.back_cover.clone(),
                 front_cover_image: opts.front_cover.clone(),
+                cover_bleed: opts.cover_bleed,
                 approved: opts.book_approved.clone(),
             },
         ) {
@@ -1932,6 +1936,7 @@ mod tests {
                 hop_clips: vec![],
                 back_cover: None,
                 front_cover: None,
+                cover_bleed: false,
                 work_dir: None,
                 draft: false,
                 events: None,
@@ -2000,6 +2005,7 @@ mod tests {
             hop_clips: vec![],
             back_cover: None,
             front_cover: None,
+            cover_bleed: false,
             work_dir: None,
             draft: false,
             events: None,

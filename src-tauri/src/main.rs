@@ -1281,6 +1281,7 @@ fn export_blocking(
         hop_clips: vec![],
         back_cover: None,
         front_cover: None,
+        cover_bleed: false,
         work_dir: None,
         draft: false,
         events: None,
