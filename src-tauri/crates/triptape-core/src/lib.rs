@@ -7,6 +7,7 @@ pub mod clip_window;
 pub mod cluster;
 pub mod db;
 pub mod embedding;
+pub mod events;
 pub mod geo;
 pub mod hash;
 pub mod itinerary;

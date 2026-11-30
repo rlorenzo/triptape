@@ -7,10 +7,11 @@
 //! triptape edit --db trip.db [--project ID] [--include REF...] [--exclude REF...] [--uninclude REF...] [--unexclude REF...]
 //!                [--solo REF...] [--unsolo REF...] [--live REF...] [--unlive REF...] [--join REF REF]... [--unjoin REF...] [--caption REF TEXT]... [--cover REF[@PCT]...] [--uncover REF...] [--hide-caption REF...] [--crop REF X Y]... [--uncrop REF...] [--frame REF X Y W H]... [--unframe REF...] [--book REF...] [--unbook REF...] [--closing REF] [--no-closing] [--feature REF...] [--whole REF...] [--row REF...] [--page-caption REF...] [--own-page REF...] [--hide-city REF...] [--book-after REF ANCHOR]... [--still VIDEO SECS] [--group REF REF...] [--unfeature|--unwhole|--unrow|--unpage-caption|--unown-page|--unhide-city|--unbook-after|--unstill|--ungroup REF...] [--list]
 //! triptape learn --db trip.db [--project ID] [--show | --backfill | --reset | --apply [--length auto|SECS|10m] [--place-override SPEC]]
-//! triptape export --db trip.db --out /path/to/out [--preset P1|P2] [--vendor shutterfly|snapfish|mixbook|generic] [--pages N] [--home LAT,LON] [--music F]... (repeat or ';'-join for a crossfaded playlist) [--keep-ambience] [--no-live-collages] [--opening-map] [--itinerary itinerary.json] [--map-style parchment|night] [--hop-clips DIR] [--back-cover IMAGE] [--title TEXT] [--title-dates TEXT] [--front-cover IMAGE] [--approved-book BOOK.json] [--resolution 4k|1080p] [--jobs N] [--quiet]
+//! triptape export --db trip.db --out /path/to/out [--preset P1|P2] [--vendor shutterfly|snapfish|mixbook|generic] [--pages N] [--home LAT,LON] [--music F]... (repeat or ';'-join for a crossfaded playlist) [--keep-ambience] [--no-live-collages] [--opening-map] [--itinerary itinerary.json] [--map-style parchment|night] [--hop-clips DIR] [--back-cover IMAGE] [--title TEXT] [--title-dates TEXT] [--front-cover IMAGE] [--approved-book BOOK.json] [--events events.json] [--resolution 4k|1080p] [--jobs N] [--quiet]
 //!                 [--segment-cache DIR | --no-segment-cache] [--segment-cache-max SIZE] [--segment-cache-min-free SIZE] [--chunk-cache-max SIZE] [--work-dir DIR] [--draft]
 //! triptape cache stats|clear [--segment-cache DIR] [--chunk-cache-max SIZE]
 //! triptape pick --db trip.db --out /path/to/new-folder [--count 800] [--project ID] [--stills-only]
+//! triptape events --db trip.db --out events.json [--pages N] [--home LAT,LON] [--project ID] [--force]
 //! triptape maps --itinerary itinerary.json --out /path/to/out [--db trip.db] [--title TEXT] [--resolution 4k|1080p] [--page WxH] [--stills-only]
 //! ```
 //!
@@ -43,6 +44,12 @@
 //! (`hevc_videotoolbox`, else `h264_videotoolbox`, else libx264
 //! ultrafast). It is for review only: the hardware encoder has no strict
 //! bitrate cap, so render without `--draft` for the film to keep.
+//!
+//! A year in review: `events` drafts an events file from a scanned year of
+//! photos (trips, days out and stretches of everyday moments, each with a
+//! share of the book in pages). Edit it, then `export --only book --events
+//! events.json`: the book is told event by event, holds only photos taken
+//! during one, and has no route map.
 //!
 //! `scan` and `export` take `--ffmpeg`, `--ffprobe` (and `export` `--typst`)
 //! paths; without them each tool comes from `TRIPTAPE_FFMPEG` and friends,
@@ -918,6 +925,10 @@ fn export_cmd(flags: &HashMap<String, String>) {
     if let Some(p) = back_cover.as_ref().filter(|p| !p.is_file()) {
         die("back-cover", format!("not found: {}", p.display()));
     }
+    // A year in review: the book is told by the owner's events.
+    let events = flags.get("events").map(|p| {
+        triptape_core::events::Events::load(Path::new(p)).unwrap_or_else(|e| die("events", e))
+    });
     let segment_cache = segment_cache_config(flags);
     // A draft of the film for reviewing an edit: 1080p, fastest encoder.
     let draft = flags.get("draft").is_some_and(|v| v != "false");
@@ -967,6 +978,7 @@ fn export_cmd(flags: &HashMap<String, String>) {
             work_dir,
             draft,
             known_faces,
+            events,
         },
     );
     console.finish();
@@ -2302,6 +2314,76 @@ fn pick_cmd(flags: &HashMap<String, String>) {
     }
 }
 
+/// Pages the events draft plans for when `--pages` is left out: the
+/// landscape book's default.
+const DEFAULT_EVENT_PAGES: usize = 60;
+
+/// `events`: draft an events file for a year-in-review book from the
+/// scanned photos, for the owner to rename, merge and re-weigh.
+fn events_cmd(flags: &HashMap<String, String>) {
+    let db_path = need(flags, "db");
+    let out = need(flags, "out");
+    let pages = match flags.get("pages") {
+        None => DEFAULT_EVENT_PAGES,
+        Some(v) => match v.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => die("--pages", "want a whole number of pages"),
+        },
+    };
+    let home = match flags.get("home") {
+        Some(h) => Some(parse_lat_lon(h).unwrap_or_else(|| die("--home", "want LAT,LON"))),
+        None => saved_settings().home.as_ref().map(|h| (h.lat, h.lon)),
+    };
+    if out.exists() && !flags.get("force").is_some_and(|v| v != "false") {
+        die(
+            "--out",
+            format!(
+                "{} exists (your edits may be in it); pass --force to replace it",
+                out.display()
+            ),
+        );
+    }
+    let db = Db::open(&db_path).unwrap_or_else(|e| die("open db", e));
+    let ep = db
+        .edited_plan(flags.get("project").map(String::as_str))
+        .unwrap_or_else(|e| die("plan", e))
+        .unwrap_or_else(|| die("plan", "no plan in db (run scan first)"));
+    let excluded: HashSet<&str> = ep.edits.excluded.iter().map(String::as_str).collect();
+    let assets: Vec<Asset> = ep
+        .assets
+        .iter()
+        .filter(|a| !excluded.contains(a.id.as_str()))
+        .cloned()
+        .collect();
+    let albums = triptape_core::osxphotos::albums_of(&assets);
+    let events = triptape_core::events::draft(&assets, &albums, home, pages)
+        .unwrap_or_else(|| die("events", "no dated photos to draft events from"));
+    let json = serde_json::to_string_pretty(&events).unwrap_or_else(|e| die("events", e));
+    std::fs::write(&out, json + "\n")
+        .unwrap_or_else(|e| die(&format!("write {}", out.display()), e));
+    let mut photos_in = vec![0usize; events.events.len()];
+    for a in assets.iter().filter(|a| a.kind != AssetKind::Video) {
+        let event = triptape_core::itinerary::asset_day(a).and_then(|d| events.index_of(d));
+        if let Some(i) = event {
+            photos_in[i] += 1;
+        }
+    }
+    for (i, e) in events.events.iter().enumerate() {
+        println!(
+            "{:>5} pages  {:>5} photos  {}",
+            e.pages,
+            photos_in[i],
+            events.heading(i)
+        );
+    }
+    println!(
+        "wrote {} ({} events). Edit names, dates and pages, then: export --only book --events {}",
+        out.display(),
+        events.events.len(),
+        out.display()
+    );
+}
+
 /// `maps`: the itinerary's parchment travel maps on their own, to look at
 /// before a full export: a clip per hop (`hop-01.mp4`...), the whole route
 /// at film size (`route.png`) and at a book page's size (`back-cover.jpg`).
@@ -2376,6 +2458,7 @@ fn main() {
         "plan" => plan_cmd(&flags),
         "export" => export_cmd(&flags),
         "pick" => pick_cmd(&flags),
+        "events" => events_cmd(&flags),
         "maps" => maps_cmd(&flags),
         "learn" => learn_cmd(&flags),
         "faces" => faces_cmd(&flags),

@@ -1283,6 +1283,7 @@ fn export_blocking(
         front_cover: None,
         work_dir: None,
         draft: false,
+        events: None,
         // The same dir the CLI uses, so `triptape cache` sees the app's
         // segments: macOS ~/Library/Caches/app.triptape.desktop/segments.
         segment_cache: triptape_media::segment_cache::default_dir().map(|dir| {

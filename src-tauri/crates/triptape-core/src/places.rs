@@ -63,15 +63,20 @@ pub fn visited_attraction(
         .map(|(n, _)| n)
 }
 
-/// Distinct days an attraction must be visited on to count as a home base.
+/// Days in a row an attraction must be visited on to count as a home base.
 pub const HOME_BASE_DAYS: usize = 3;
 
+/// Two visits this many days apart, or fewer, are days in a row of one
+/// stay (a day at sea or out of town between them).
+const HOME_BASE_GAP_DAYS: i32 = 2;
+
 /// Attractions the trip keeps coming back to: [`PLACE_MIN_SHOTS`] or more
-/// photos within [`PLACE_RADIUS_M`] on [`HOME_BASE_DAYS`] or more days.
-/// That is the hotel's neighbourhood (Masjid Omar beside the Singapore
-/// hotel, every morning), not a sight, so it never names a chapter or a
-/// photo. A sight visited once in depth (Sensō-ji: 22 photos on one day,
-/// a stray shot on two others) stays.
+/// photos within [`PLACE_RADIUS_M`] on [`HOME_BASE_DAYS`] or more days of
+/// one stay. That is the hotel's neighbourhood (Masjid Omar beside the
+/// Singapore hotel, every morning), not a sight, so it never names a
+/// chapter or a photo. A sight visited once in depth (Sensō-ji: 22 photos
+/// on one day, a stray shot on two others) stays, and so does one the
+/// owner returns to weeks apart (three days at Disneyland over a year).
 pub fn home_bases(assets: &[Asset]) -> HashSet<String> {
     let poi: Vec<Option<String>> = assets.iter().map(photo_attraction).collect();
     home_bases_of(&day_visits(assets.iter().zip(&poi)))
@@ -93,16 +98,29 @@ fn day_visits<'a>(
 
 /// [`home_bases`] from a [`day_visits`] tally.
 fn home_bases_of(visits: &HashMap<(jiff::civil::Date, &str), usize>) -> HashSet<String> {
-    let mut days: HashMap<&str, usize> = HashMap::new();
-    for (&(_, poi), &n) in visits {
+    let mut days: HashMap<&str, Vec<jiff::civil::Date>> = HashMap::new();
+    for (&(day, poi), &n) in visits {
         if n >= PLACE_MIN_SHOTS {
-            *days.entry(poi).or_default() += 1;
+            days.entry(poi).or_default().push(day);
         }
     }
     days.into_iter()
-        .filter(|&(_, d)| d >= HOME_BASE_DAYS)
-        .map(|(poi, _)| poi.to_string())
+        .filter_map(|(poi, mut days)| (longest_stay(&mut days) >= HOME_BASE_DAYS).then_some(poi))
+        .map(str::to_string)
         .collect()
+}
+
+/// The most of `days` that fall in one stay: each at most
+/// [`HOME_BASE_GAP_DAYS`] after the one before.
+fn longest_stay(days: &mut [jiff::civil::Date]) -> usize {
+    days.sort_unstable();
+    let (mut best, mut run) = (0, 0);
+    for (i, d) in days.iter().enumerate() {
+        let near = i > 0 && (*d - days[i - 1]).get_days() <= HOME_BASE_GAP_DAYS;
+        run = if near { run + 1 } else { 1 };
+        best = best.max(run);
+    }
+    best
 }
 
 /// Where the itinerary alone puts a photo, before any attraction.
@@ -392,6 +410,14 @@ mod tests {
         assert!(
             !home_bases(&seen(&[0, 1])).contains(&name),
             "two days is a visit"
+        );
+        assert!(
+            !home_bases(&seen(&[0, 8, 34])).contains(&name),
+            "three days weeks apart are three visits, not a stay"
+        );
+        assert!(
+            home_bases(&seen(&[0, 2, 4])).contains(&name),
+            "a day out between mornings at the hotel is still one stay"
         );
         let plan = plan_of(vec![]);
         assert!(

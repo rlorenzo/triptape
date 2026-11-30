@@ -41,6 +41,11 @@ cargo run -p triptape-media --bin triptape -- export --db trip.db --out ~/Movies
 # service trims and caps the pages it binds (Shutterfly 111, Snapfish 150);
 # the default, generic, uses the widest margins.
 cargo run -p triptape-media --bin triptape -- export --db trip.db --out ~/Movies/TripTape/trip --only book --vendor shutterfly --pages 111
+# A year in review: draft the year's events (trips, days out, everyday
+# moments, each with a share of the book in pages), edit events.json, then
+# make the book from it. The book is told event by event, without a map.
+cargo run -p triptape-media --bin triptape -- events --db year.db --out events.json --pages 54
+cargo run -p triptape-media --bin triptape -- export --db year.db --out ~/Movies/TripTape/2026 --only book --preset P2 --pages 54 --events events.json --title "Our 2026"
 # Copy the trip's best 800 photos (with their Live Photo motion) into a new folder.
 # Captioned photos come first; a shot that repeats a scene is skipped unless
 # different people are in it. Add --stills-only to leave the motion out.
