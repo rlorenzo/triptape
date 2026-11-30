@@ -545,7 +545,7 @@ pub fn book_notes(fallbacks: &[String]) -> Vec<String> {
     // The renderer's own wording of a soft-photo warning, so a reworded
     // message still matches.
     let soft = preflight(
-        BookPreset::P1,
+        BookPreset::P1.page_range().0,
         MAX_BOOK_PAGES,
         &[],
         &[(1, DpiVerdict::Warn)],
@@ -1941,11 +1941,16 @@ mod tests {
     #[test]
     fn book_notes_group_the_print_check_in_plain_words() {
         use triptape_media::render_book::{preflight, DpiVerdict};
-        let soft = preflight(BookPreset::P1, 60, &[], &[(3, DpiVerdict::Warn)])
-            .into_iter()
-            .find(|i| i.level == "warn")
-            .unwrap()
-            .message;
+        let soft = preflight(
+            BookPreset::P1.page_range().0,
+            60,
+            &[],
+            &[(3, DpiVerdict::Warn)],
+        )
+        .into_iter()
+        .find(|i| i.level == "warn")
+        .unwrap()
+        .message;
         let fallbacks: Vec<String> = vec![
             format!("page 12: {soft}"),
             format!("page 3: {soft}"),
