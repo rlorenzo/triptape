@@ -518,6 +518,11 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
 }
 
+/// Whether `p` lies strictly inside `r` grown by `pad` on every side.
+fn inside(r: Rect, p: P, pad: f64) -> bool {
+    p.0 > r.0 - pad && p.0 < r.2 + pad && p.1 > r.1 - pad && p.1 < r.3 + pad
+}
+
 /// Points every few units along `pts`, for keeping plaques off a line.
 fn sampled(pts: &[P]) -> Vec<P> {
     let mut out = vec![];
@@ -555,12 +560,11 @@ fn leader_crossings(pin: P, rect: Rect, taken: &[Rect]) -> usize {
         return 0;
     };
     let on_line = sampled(&[pin, edge]);
-    let holds = |t: &Rect, p: &P| p.0 > t.0 && p.0 < t.2 && p.1 > t.1 && p.1 < t.3;
     taken
         .iter()
         // The pin's own box, where the line starts, is not a crossing.
-        .filter(|t| !holds(t, &pin))
-        .filter(|t| on_line.iter().any(|p| holds(t, p)))
+        .filter(|&&t| !inside(t, pin, 0.0))
+        .filter(|&&t| on_line.iter().any(|&p| inside(t, p, 0.0)))
         .count()
 }
 
@@ -590,10 +594,7 @@ fn pick_spot(
     };
     let covered = |c: &P| {
         let r = rect(c);
-        let pad = 5.0;
-        ink.iter()
-            .filter(|p| p.0 > r.0 - pad && p.0 < r.2 + pad && p.1 > r.1 - pad && p.1 < r.3 + pad)
-            .count()
+        ink.iter().filter(|&&p| inside(r, p, 5.0)).count()
     };
     candidates
         .iter()
@@ -1545,6 +1546,12 @@ mod tests {
         assert_eq!(
             leader_crossings(pin, (200.0, 200.0, 300.0, 230.0), &between),
             1
+        );
+        // The pin's own box, where the leader starts, is not a crossing.
+        let own = (31.0, 206.0, 49.0, 224.0);
+        assert_eq!(
+            leader_crossings(pin, (200.0, 200.0, 300.0, 230.0), &[own]),
+            0
         );
         // A box beside its pin needs no leader, so nothing is crossed.
         assert_eq!(leader(pin, (50.0, 200.0, 150.0, 230.0)), None);
