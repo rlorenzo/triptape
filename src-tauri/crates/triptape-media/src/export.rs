@@ -81,6 +81,11 @@ pub struct ExportOptions {
     /// [`VideoOptions::draft`]): `hero-draft.mp4` and its sidecars, beside
     /// any keepsake `hero.mp4`, which is left alone.
     pub draft: bool,
+    /// The owner's events, for a year in review: the book is told event by
+    /// event (not day by day), holds only photos taken during one, shares
+    /// its pages among them as the owner weighed them, and has no route
+    /// map. The film and reels are unaffected.
+    pub events: Option<triptape_core::events::Events>,
 }
 
 /// File stem of the hero film and its sidecars: a draft never takes the
@@ -1097,6 +1102,8 @@ fn export_inner(
             .map(|i| i.cruises().into_iter().map(|c| c.ship).collect())
             .unwrap_or_default();
         let layout = &plan.book_layout;
+        // Photos taken on a day no event covers stay out of an events book.
+        let mut outside_events = 0usize;
         for a in assets
             .iter()
             // Videos only as the frame the owner chose (`--still`).
@@ -1105,6 +1112,15 @@ fn export_inner(
                     && in_book_flow(&chapter_of, &a.id)
             })
         {
+            let event = opts
+                .events
+                .as_ref()
+                .map(|ev| asset_day(a).and_then(|d| ev.index_of(d)));
+            if event == Some(None) {
+                outside_events += 1;
+                continue;
+            }
+            let event = event.flatten();
             if let Err(reason) = verify_source(&asset_snapshot(a), &a.path) {
                 report.fallbacks.push(format!("book: {reason}; skipped"));
                 continue;
@@ -1128,8 +1144,16 @@ fn export_inner(
             } else {
                 (w, h)
             };
-            let chapter = chapter_of.get(a.id.as_str()).copied();
-            let day = asset_day(a).zip(trip_start).map(|(d, s)| trip_day(d, s));
+            // An event is the photo's chapter and its "day" at once: pages
+            // break between events, never between an event's days, and
+            // each event's first page carries its heading.
+            let (chapter, day) = match event {
+                Some(e) => (Some(e), u32::try_from(e + 1).ok()),
+                None => (
+                    chapter_of.get(a.id.as_str()).copied(),
+                    asset_day(a).zip(trip_start).map(|(d, s)| trip_day(d, s)),
+                ),
+            };
             let place = book_places.get(&a.id).cloned();
             let closing = plan.closing.as_deref() == Some(a.id.as_str());
             // Pinned by the owner: into the book, onto the cover, or by a
@@ -1158,7 +1182,7 @@ fn export_inner(
                     .map(|list| list.iter().map(render_book::KnownBox::from).collect())
                     .unwrap_or_default(),
                 area: match spot {
-                    Spot::Named(name) => Some(name.to_string()),
+                    Spot::Named(name) if event.is_none() => Some(name.to_string()),
                     _ => None,
                 },
                 day,
@@ -1170,9 +1194,12 @@ fn export_inner(
                 }),
                 // Captioned, pinned into the book, or pinned to the cover by
                 // the owner: always placed (the page cap never drops it).
+                // In a year in review a caption only helps a photo's score:
+                // a captioned trip would otherwise take the whole book.
                 keep: pinned
                     || closing
-                    || has_caption(plan.captions.get(&a.id).map(String::as_str)),
+                    || (event.is_none()
+                        && has_caption(plan.captions.get(&a.id).map(String::as_str))),
                 pinned,
                 taken_at: a.taken_at,
                 phash: a.phash,
@@ -1202,9 +1229,17 @@ fn export_inner(
                 place_is_city: book_places
                     .get(&a.id)
                     .is_some_and(|pl| cities.contains(pl.as_str())),
+                event_pages: event
+                    .zip(opts.events.as_ref())
+                    .map(|(e, ev)| ev.events[e].pages),
             };
             // The owner's framing (`--frame`): the page sees only that part.
             book_photos.push(photo.framed(plan.frame.get(&a.id).copied()));
+        }
+        if outside_events > 0 {
+            report.fallbacks.push(format!(
+                "book: {outside_events} photos were taken on days outside every event and are left out"
+            ));
         }
         // A photo and the owner's `_edited` version of it are one photo:
         // the edit stays.
@@ -1225,12 +1260,21 @@ fn export_inner(
                 .copied()
                 .unwrap_or(usize::MAX)
         });
+        // Events print in the owner's order, each whole: one may gather
+        // days that are weeks apart (stable, so its photos keep theirs).
+        if opts.events.is_some() {
+            book_photos.sort_by_key(|p| p.chapter);
+        }
         group_pages(&mut book_photos, &layout.groups);
         book_moves(&mut book_photos, &layout.after);
         own_pages(&mut book_photos, &layout.own_page);
         let book_dir = out_dir.join("book");
         let staged_book = stage.join("book");
         // Day-marker titles: day once, with the location.
+        let event_titles: Option<Vec<String>> = opts
+            .events
+            .as_ref()
+            .map(|ev| (0..ev.events.len()).filter_map(|i| ev.heading(i)).collect());
         let chapter_titles: Vec<String> = plan
             .chapters
             .iter()
@@ -1258,7 +1302,10 @@ fn export_inner(
         // route map before it. Their front cover is the trip's map too: the
         // map page shows it, not a plainer drawn one.
         let owner_map = opts.front_cover.as_ref().filter(|p| p.is_file());
-        let book_map = if let Some(front) = owner_map.filter(|_| opts.back_cover.is_none()) {
+        // A year is not a route: its book has no map page.
+        let book_map = if opts.events.is_some() {
+            None
+        } else if let Some(front) = owner_map.filter(|_| opts.back_cover.is_none()) {
             Some(front.clone())
         } else if book_route.len() >= 2 && opts.back_cover.is_none() {
             let card = work.join("route_card_book.png");
@@ -1278,8 +1325,8 @@ fn export_inner(
             book_map
                 .as_deref()
                 .or(map_card.as_deref())
-                .filter(|_| opts.back_cover.is_none()),
-            &chapter_titles,
+                .filter(|_| opts.back_cover.is_none() && opts.events.is_none()),
+            event_titles.as_deref().unwrap_or(&chapter_titles),
             &staged_book,
             &BookOptions {
                 preset: opts.preset,
@@ -1289,13 +1336,19 @@ fn export_inner(
                 ffmpeg_bin: caps.ffmpeg_bin.clone(),
                 max_pages: opts.book_max_pages,
                 progress: opts.progress.clone(),
-                // The itinerary's span, else the first to last photo day.
+                // The events' year; else the itinerary's span, else the
+                // first to last photo day.
                 dates: opts
-                    .itinerary
+                    .events
                     .as_ref()
-                    .and_then(|i| i.span())
-                    .or(photo_span)
-                    .map(|(a, b)| triptape_core::plan::date_range_label(a, b)),
+                    .and_then(|ev| ev.date_line())
+                    .or_else(|| {
+                        opts.itinerary
+                            .as_ref()
+                            .and_then(|i| i.span())
+                            .or(photo_span)
+                            .map(|(a, b)| triptape_core::plan::date_range_label(a, b))
+                    }),
                 faces: opts.faces.clone(),
                 journey: journey(),
                 back_cover_image: opts.back_cover.clone(),
@@ -1880,6 +1933,7 @@ mod tests {
                 front_cover: None,
                 work_dir: None,
                 draft: false,
+                events: None,
             },
         );
         assert!(matches!(err, Err(crate::MediaError::Cancelled)), "{err:?}");
@@ -1947,6 +2001,7 @@ mod tests {
             front_cover: None,
             work_dir: None,
             draft: false,
+            events: None,
         };
         let report = export_all(&Default::default(), &empty_plan(), &[], &out, &opts).unwrap();
         assert!(!out.join(".work").exists(), "{:?}", report.fallbacks);

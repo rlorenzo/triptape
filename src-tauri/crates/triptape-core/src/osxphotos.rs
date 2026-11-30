@@ -37,6 +37,9 @@ pub struct LibraryEntry {
     pub tz_offset_secs: Option<i32>,
     /// `(latitude, longitude)` when both are known and in range.
     pub gps: Option<(f64, f64)>,
+    /// The albums the photo is in (`albums`): the owner's own grouping,
+    /// which names the events of a year-in-review book.
+    pub albums: Vec<String>,
 }
 
 impl std::fmt::Debug for LibraryEntry {
@@ -48,6 +51,7 @@ impl std::fmt::Debug for LibraryEntry {
             .field("taken_at", &self.taken_at)
             .field("tz_offset_secs", &self.tz_offset_secs)
             .field("gps", &self.gps.is_some())
+            .field("albums", &self.albums.len())
             .finish()
     }
 }
@@ -100,6 +104,40 @@ impl OsxPhotosIndex {
         let rel = self.roots.iter().find_map(|r| path.strip_prefix(r).ok())?;
         self.entries.get(&key(rel)?)
     }
+}
+
+/// How many folders above a file to look for its export database: an
+/// export sorted into dated subfolders keeps the database at its top.
+const EXPORT_DB_DEPTH: usize = 3;
+
+/// Each asset's album names, by asset id, from the osxphotos export
+/// database of the folder it was exported into. Assets outside an export,
+/// or in no album, are left out.
+pub fn albums_of(assets: &[crate::types::Asset]) -> HashMap<String, Vec<String>> {
+    let dirs_of = |a: &crate::types::Asset| {
+        a.path
+            .ancestors()
+            .skip(1)
+            .take(EXPORT_DB_DEPTH)
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>()
+    };
+    // Each folder's database is read once, however many photos it holds.
+    let mut indexes: HashMap<PathBuf, Option<OsxPhotosIndex>> = HashMap::new();
+    for dir in assets.iter().flat_map(dirs_of) {
+        indexes
+            .entry(dir)
+            .or_insert_with_key(|dir| OsxPhotosIndex::load(dir));
+    }
+    assets
+        .iter()
+        .filter_map(|a| {
+            let entry = dirs_of(a)
+                .iter()
+                .find_map(|dir| indexes.get(dir)?.as_ref()?.get(&a.path))?;
+            (!entry.albums.is_empty()).then(|| (a.id.clone(), entry.albums.clone()))
+        })
+        .collect()
 }
 
 /// Lookup key for a path relative to the export folder.
@@ -213,6 +251,17 @@ fn parse_photoinfo(json: &str) -> Option<LibraryEntry> {
     let gps = coord("latitude")
         .zip(coord("longitude"))
         .and_then(|(lat, lon)| crate::metadata::valid_lat_lon(lat, lon));
+    let albums = v
+        .get("albums")
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(str::trim))
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     Some(LibraryEntry {
         description,
         persons,
@@ -220,6 +269,7 @@ fn parse_photoinfo(json: &str) -> Option<LibraryEntry> {
         taken_at,
         tz_offset_secs,
         gps,
+        albums,
     })
 }
 
@@ -556,6 +606,33 @@ mod tests {
         assert_eq!(listing(&folder), before);
         drop(idx);
         assert_eq!(listing(&folder), before);
+    }
+
+    #[test]
+    fn albums_reach_assets_in_subfolders_of_the_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("2026");
+        std::fs::create_dir_all(folder.join("03")).unwrap();
+        write_db(
+            &folder,
+            &[
+                (
+                    "03/IMG_1.HEIC",
+                    "u1",
+                    r#"{"albums":["Kern River 2026"," ",7]}"#,
+                ),
+                ("IMG_2.HEIC", "u2", r#"{"albums":[]}"#),
+            ],
+        );
+        let asset = |id: &str, rel: &str| Asset::new(id, folder.join(rel), AssetKind::Photo);
+        let assets = [
+            asset("a", "03/IMG_1.HEIC"),
+            asset("b", "IMG_2.HEIC"),
+            Asset::new("c", "/elsewhere/IMG_3.HEIC".into(), AssetKind::Photo),
+        ];
+        let albums = albums_of(&assets);
+        assert_eq!(albums.len(), 1, "only the photo in an album");
+        assert_eq!(albums["a"], ["Kern River 2026"]);
     }
 
     #[test]

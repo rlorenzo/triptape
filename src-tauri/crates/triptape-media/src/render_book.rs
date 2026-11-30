@@ -279,6 +279,11 @@ pub struct BookPhoto {
     pub page_group: bool,
     /// The photo's place is a city the trip stopped in (not a sight).
     pub place_is_city: bool,
+    /// Year in review: the pages the owner gave this photo's event (its
+    /// chapter). Chapters then share the book by these pages, not by how
+    /// many photos each has, and open with a heading on their first photo
+    /// page, not a divider. `None` in a trip's book.
+    pub event_pages: Option<f32>,
     /// The itinerary puts the shot on board the ship.
     pub aboard: bool,
     /// Detected faces (normalised boxes), when the face models ran: page
@@ -368,6 +373,7 @@ impl BookPhoto {
             caption_for_page: false,
             page_group: false,
             place_is_city: false,
+            event_pages: None,
             aboard: false,
             faces: vec![],
             closing: false,
@@ -1101,7 +1107,9 @@ fn book_flow(photos: &[BookPhoto], has_map: bool, cap: usize) -> Vec<FlowPage> {
     // owner's page group.
     let no_divider: Vec<bool> = photos
         .iter()
-        .map(|p| p.page_group || (p.keep && !p.is_of_people()))
+        // An event of a year in review opens on its own first page too:
+        // a few pages each leave none to spare for title pages.
+        .map(|p| p.page_group || p.event_pages.is_some() || (p.keep && !p.is_of_people()))
         .collect();
     let one_page: Vec<bool> = photos.iter().map(|p| p.page_group).collect();
     flow_pages(
@@ -1269,8 +1277,18 @@ fn select_in_scenes(
         }
     }
     let sizes: Vec<usize> = groups.iter().map(|(_, m)| m.len()).collect();
+    // The owner's pages per event, when every chapter is one.
+    let pages: Option<Vec<f32>> = groups
+        .iter()
+        .map(|(_, m)| photos[m[0]].event_pages)
+        .collect();
     let mut sel = curated;
-    for ((_, members), quota) in groups.iter().zip(chapter_quotas(&sizes, keep - sel.len())) {
+    let slots = keep - sel.len();
+    let quotas = match pages {
+        Some(pages) => weighted_quotas(&sizes, &pages, slots),
+        None => chapter_quotas(&sizes, slots),
+    };
+    for ((_, members), quota) in groups.iter().zip(quotas) {
         let picks = best_per_stretch(photos, scene, members, quota, &sel);
         sel.extend(picks);
     }
@@ -1459,6 +1477,45 @@ fn chapter_quotas(sizes: &[usize], slots: usize) -> Vec<usize> {
             quotas[i] += 1;
             given += 1;
         }
+    }
+    quotas
+}
+
+/// Share `slots` among chapters by `weights` (an event's pages), not by
+/// their `sizes`: a month abroad with thousands of photos gets the pages
+/// the owner gave it and no more. Every chapter gets one slot first when
+/// there are enough; a chapter with fewer photos than its share passes the
+/// rest on to the others. `slots` must not exceed the sum of `sizes`.
+fn weighted_quotas(sizes: &[usize], weights: &[f32], slots: usize) -> Vec<usize> {
+    let floor = usize::from(slots >= sizes.len());
+    let mut quotas: Vec<usize> = sizes.iter().map(|&n| floor.min(n)).collect();
+    let mut left = slots.saturating_sub(quotas.iter().sum());
+    while left > 0 {
+        let open: Vec<usize> = (0..sizes.len()).filter(|&i| quotas[i] < sizes[i]).collect();
+        let total: f64 = open.iter().map(|&i| f64::from(weights[i].max(0.0))).sum();
+        if open.is_empty() {
+            break;
+        }
+        let mut given = 0;
+        if total > 0.0 {
+            for &i in &open {
+                let share = (left as f64 * f64::from(weights[i].max(0.0)) / total).floor() as usize;
+                let take = share.min(sizes[i] - quotas[i]);
+                quotas[i] += take;
+                given += take;
+            }
+        }
+        // Flooring left less than one slot each: the heaviest chapters with
+        // room take one apiece (the earlier on a tie).
+        if given == 0 {
+            let mut by_weight = open;
+            by_weight.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
+            for i in by_weight.into_iter().take(left) {
+                quotas[i] += 1;
+                given += 1;
+            }
+        }
+        left -= given;
     }
     quotas
 }
@@ -1771,6 +1828,8 @@ pub fn render_book(
     // When the last photo page's latest photo was taken, for the
     // chronology check.
     let mut last_time: Option<i64> = None;
+    // The event the page before was in (a year in review).
+    let mut last_event: Option<usize> = None;
     // Consumption order: hero, then the spread wide photo, then the rest
     // in story order, each page's photos picked for sharpness — every photo
     // placed exactly once, exactly as `planned_blocked` simulated.
@@ -1901,9 +1960,15 @@ pub fn render_book(
                 // The places of this page's photos, in the order visited:
                 // a label names what the page shows, not the whole day.
                 let plate_w = safe.plate_w(opts.preset.trim_inches().0, true);
-                let title = title
-                    .map(|t| one_line_heading(places_in_time_order(&t, &slot), &slot, plate_w));
-                page_caps = titled(title, page_caps);
+                // An event's heading is the owner's own: its name, then
+                // its dates, whatever places the page shows.
+                page_caps = if slot[0].event_pages.is_some() {
+                    event_lines(title, page_caps)
+                } else {
+                    let title = title
+                        .map(|t| one_line_heading(places_in_time_order(&t, &slot), &slot, plate_w));
+                    titled(title, page_caps)
+                };
                 if !page_caps.is_empty() {
                     captions.entry(page_no).or_default().extend(page_caps);
                 }
@@ -1961,6 +2026,15 @@ pub fn render_book(
                 // The hero is the opening's best shot pulled to the front,
                 // not its earliest, so it neither checks nor sets the time
                 // the next page must follow (as with the spread).
+                // Each event of a year in review keeps its own time order:
+                // events print in the owner's order, and one may gather
+                // days from across the year.
+                if let Some(first) = slot.first().filter(|p| p.event_pages.is_some()) {
+                    if first.chapter != last_event {
+                        last_time = None;
+                    }
+                    last_event = first.chapter;
+                }
                 if fp.kind != PageKind::Hero {
                     fallbacks.extend(time_order_notes(page_no, &slot, &cells, &mut last_time));
                 }
@@ -2403,6 +2477,24 @@ fn titled(title: Option<String>, caps: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|c| !is_dateline(c) && !title.contains(c.as_str()));
     std::iter::once(title.clone()).chain(rest).collect()
+}
+
+/// Lead `caps` with an event's heading (`August 9–11 — Lana's birthday`,
+/// see [`triptape_core::events::Events::heading`]): its name on the title
+/// line and its dates on the line under it. An event without a name has
+/// its dates as the title.
+fn event_lines(title: Option<String>, caps: Vec<String>) -> Vec<String> {
+    let Some(title) = title else {
+        return caps;
+    };
+    match title.split_once(" — ") {
+        Some((dates, name)) => {
+            let mut lines = titled(Some(name.to_string()), caps);
+            lines.insert(1, dates.to_string());
+            lines
+        }
+        None => titled(Some(title), caps),
+    }
 }
 
 /// A day title (`Day 5 · Wed, Oct 7 — Tsurugaoka Hachimangū`) with the
@@ -7112,6 +7204,75 @@ mod tests {
         assert!(dropped.is_empty());
         assert!(sel.contains(&2) && !sel.contains(&1), "{sel:?}");
         assert!(sel.windows(2).all(|w| w[0] < w[1]), "story order: {sel:?}");
+    }
+
+    #[test]
+    fn an_event_page_leads_with_its_name_then_its_dates() {
+        let caps = || vec!["Cabo San Lucas".to_string()];
+        assert_eq!(
+            event_lines(
+                Some("February 27 – March 4 — Birthday Cruise".into()),
+                caps()
+            ),
+            ["Birthday Cruise", "February 27 – March 4", "Cabo San Lucas"]
+        );
+        // No name: the dates are the title.
+        assert_eq!(
+            event_lines(Some("April 12".into()), caps()),
+            ["April 12", "Cabo San Lucas"]
+        );
+        // A later page of the event: no heading.
+        assert_eq!(event_lines(None, caps()), caps());
+    }
+
+    #[test]
+    fn weighted_quotas_follow_the_pages_not_the_photo_counts() {
+        // A month abroad (3000 photos, 18 pages) beside a birthday (130
+        // photos, 4 pages) and a day out (40 photos, 2 pages).
+        let q = weighted_quotas(&[3000, 130, 40], &[18.0, 4.0, 2.0], 96);
+        assert_eq!(q.iter().sum::<usize>(), 96);
+        assert_eq!(q, [72, 16, 8]);
+        // An event with fewer photos than its share passes the rest on.
+        let q = weighted_quotas(&[3000, 5, 40], &[18.0, 4.0, 2.0], 96);
+        assert_eq!(q.iter().sum::<usize>(), 96);
+        assert_eq!(q[1], 5);
+        assert!(q[0] > 72 && q[2] > 8, "{q:?}");
+        // Every event keeps a photo while there are enough slots.
+        assert_eq!(
+            weighted_quotas(&[50, 50, 50], &[30.0, 0.5, 0.5], 3),
+            [1, 1, 1]
+        );
+        // Never more than there are.
+        for slots in 0..=12 {
+            let q = weighted_quotas(&[4, 3, 5], &[1.0, 9.0, 2.0], slots);
+            assert_eq!(q.iter().sum::<usize>(), slots, "{slots}: {q:?}");
+            assert!(q.iter().zip([4, 3, 5]).all(|(q, n)| *q <= n), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn events_share_a_capped_book_by_their_pages() {
+        // Event 0 has ten times the photos of event 1 but the same pages.
+        let photo = |i: usize, chapter: usize| BookPhoto {
+            asset_id: format!("p{i}"),
+            chapter: Some(chapter),
+            day: Some(chapter as u32 + 1),
+            event_pages: Some(2.0),
+            taken_at: Some(i as i64 * 10_000),
+            ..BookPhoto::blank()
+        };
+        let photos: Vec<BookPhoto> = (0..110).map(|i| photo(i, usize::from(i >= 100))).collect();
+        let (sel, dropped) = select_for_cap(&photos, 12);
+        assert!(dropped.is_empty());
+        let small = sel.iter().filter(|&&i| i >= 100).count();
+        assert_eq!((sel.len(), small), (12, 6), "half each: {sel:?}");
+        // And neither event opens on a divider page.
+        let picked: Vec<BookPhoto> = sel.iter().map(|&i| photos[i].clone()).collect();
+        let kinds: Vec<PageKind> = book_flow(&picked, false, 60)
+            .iter()
+            .map(|p| p.kind)
+            .collect();
+        assert!(!kinds.contains(&PageKind::Divider), "{kinds:?}");
     }
 
     #[test]
