@@ -518,6 +518,11 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
 }
 
+/// Whether `p` lies strictly inside `r` grown by `pad` on every side.
+fn inside(r: Rect, p: P, pad: f64) -> bool {
+    p.0 > r.0 - pad && p.0 < r.2 + pad && p.1 > r.1 - pad && p.1 < r.3 + pad
+}
+
 /// Points every few units along `pts`, for keeping plaques off a line.
 fn sampled(pts: &[P]) -> Vec<P> {
     let mut out = vec![];
@@ -537,12 +542,48 @@ fn sampled(pts: &[P]) -> Vec<P> {
     out
 }
 
+/// A box set farther than this from its pin is tied back to it with a
+/// leader line.
+const LEADER_MIN: f64 = 24.0;
+
+/// Where the leader from `pin` meets the nearest edge of `rect`, or `None`
+/// when the box sits close enough to need none.
+fn leader(pin: P, rect: Rect) -> Option<P> {
+    let edge = (pin.0.clamp(rect.0, rect.2), pin.1.clamp(rect.1, rect.3));
+    ((edge.0 - pin.0).hypot(edge.1 - pin.1) > LEADER_MIN).then_some(edge)
+}
+
+/// How many of the `taken` boxes the leader from `pin` to `rect` runs
+/// through. The start of the line, on the pin's own box, is not counted.
+fn leader_crossings(pin: P, rect: Rect, taken: &[Rect]) -> usize {
+    let Some(edge) = leader(pin, rect) else {
+        return 0;
+    };
+    let on_line = sampled(&[pin, edge]);
+    taken
+        .iter()
+        // The pin's own box, where the line starts, is not a crossing.
+        .filter(|&&t| !inside(t, pin, 0.0))
+        .filter(|&&t| on_line.iter().any(|&p| inside(t, p, 0.0)))
+        .count()
+}
+
 /// The top-left corner for a `size` box: the candidate that stays inside
 /// the frame (by `margin`), clear of `taken`, and covers the least of the
-/// `ink` points. Earlier candidates win ties. With no candidate that
-/// fits, the first one pulled into the frame.
-fn pick_spot(candidates: &[P], size: P, frame: P, margin: f64, taken: &[Rect], ink: &[P]) -> P {
+/// `ink` points. For a box tied to a `pin`, a spot whose leader runs
+/// through none of the `taken` boxes comes first. Earlier candidates win
+/// ties. With no candidate that fits, the first one pulled into the frame.
+fn pick_spot(
+    candidates: &[P],
+    size: P,
+    frame: P,
+    margin: f64,
+    taken: &[Rect],
+    ink: &[P],
+    pin: Option<P>,
+) -> P {
     let rect = |&(x, y): &P| (x, y, x + size.0, y + size.1);
+    let crossings = |c: &P| pin.map_or(0, |pin| leader_crossings(pin, rect(c), taken));
     let fits = |c: &P| {
         let r = rect(c);
         r.0 >= margin
@@ -553,16 +594,13 @@ fn pick_spot(candidates: &[P], size: P, frame: P, margin: f64, taken: &[Rect], i
     };
     let covered = |c: &P| {
         let r = rect(c);
-        let pad = 5.0;
-        ink.iter()
-            .filter(|p| p.0 > r.0 - pad && p.0 < r.2 + pad && p.1 > r.1 - pad && p.1 < r.3 + pad)
-            .count()
+        ink.iter().filter(|&&p| inside(r, p, 5.0)).count()
     };
     candidates
         .iter()
         .enumerate()
         .filter(|(_, c)| fits(c))
-        .min_by_key(|(i, c)| (covered(c), *i))
+        .min_by_key(|(i, c)| (crossings(c), covered(c), *i))
         .map_or_else(
             || {
                 let (x, y) = candidates[0];
@@ -1042,7 +1080,7 @@ impl HopScene {
                 (ax - lw / 2.0, ay - 112.0),
                 (ax - lw / 2.0, ay + 60.0),
             ];
-            let spot = pick_spot(&spots, (lw, lh), frame, 30.0, &taken, &ink);
+            let spot = pick_spot(&spots, (lw, lh), frame, 30.0, &taken, &ink, None);
             taken.push((spot.0, spot.1, spot.0 + lw, spot.1 + lh));
             plaque = plaque_sprite(&text, 25.0, spot, "plaque");
         }
@@ -1061,7 +1099,7 @@ impl HopScene {
                     (ax - b - 30.0, ay + 14.0),
                     (ax + 40.0, ay + 14.0),
                 ];
-                let spot = pick_spot(&spots, (b, b), frame, 30.0, &taken, &ink);
+                let spot = pick_spot(&spots, (b, b), frame, 30.0, &taken, &ink, None);
                 taken.push((spot.0, spot.1, spot.0 + b, spot.1 + b));
                 (img, ((spot.0 + b / 2.0) * u, (spot.1 + b / 2.0) * u))
             });
@@ -1084,7 +1122,7 @@ impl HopScene {
                 (sx - tw / 2.0, sy + 44.0),
                 (sx - tw / 2.0, sy - 44.0 - th),
             ];
-            let spot = pick_spot(&spots, (tw, th), frame, 30.0, &taken, &ink);
+            let spot = pick_spot(&spots, (tw, th), frame, 30.0, &taken, &ink, None);
             tag = plaque_sprite(text, 19.0, spot, "tag");
         }
 
@@ -1322,13 +1360,14 @@ pub fn render_overview(
     let anchors: Vec<P> = journey.nodes.iter().map(|n| view.xy(n.pos)).collect();
     // Plaques keep clear of the banner, the compass and every pin.
     let mut taken: Vec<Rect> = vec![(frame.0 - 160.0, frame.1 - 175.0, frame.0, frame.1)];
-    let mut over = String::new();
+    // Leaders go under every plaque, the title's too.
+    let (mut leaders, mut plaques) = (String::new(), String::new());
     if let Some(title) = title {
         let (tw, th) = plaque_size(title, title_size);
         let (x, y) = ((frame.0 - tw) / 2.0, 34.0);
         taken.push((x, y, x + tw, y + th));
         let _ = write!(
-            over,
+            plaques,
             "<g transform='translate({x:.1},{y:.1})'>{}</g>",
             plaque_svg(title, title_size)
         );
@@ -1371,24 +1410,27 @@ pub fn render_overview(
                 ]
             })
             .collect();
-        let (x, y) = pick_spot(&spots, (lw, lh), frame, 26.0, &taken, &ink);
-        taken.push((x, y, x + lw, y + lh));
-        // A plaque set away from its pin is tied back with a leader.
-        let edge = (ax.clamp(x, x + lw), ay.clamp(y, y + lh));
-        if (edge.0 - ax).hypot(edge.1 - ay) > 24.0 {
+        let (x, y) = pick_spot(&spots, (lw, lh), frame, 26.0, &taken, &ink, Some((ax, ay)));
+        let plaque = (x, y, x + lw, y + lh);
+        taken.push(plaque);
+        // A plaque set away from its pin is tied back with a leader, drawn
+        // under every plaque; later plaques keep off it like off the route.
+        if let Some(edge) = leader((ax, ay), plaque) {
             let _ = write!(
-                over,
+                leaders,
                 "<line x1='{ax:.1}' y1='{ay:.1}' x2='{:.1}' y2='{:.1}' stroke='#4a2f14' stroke-width='1.4'/>",
                 edge.0, edge.1
             );
+            ink.extend(sampled(&[(ax, ay), edge]));
         }
         let _ = write!(
-            over,
+            plaques,
             "<circle cx='{ax:.1}' cy='{ay:.1}' r='6' fill='{RED}' stroke='#f2e3bd' stroke-width='1.8'/>\
              <g transform='translate({x:.1},{y:.1})'>{}</g>",
             plaque_svg(text, label_size)
         );
     }
+    let over = leaders + &plaques;
     Ok(flatten(rasterize(
         typst_bin,
         &sheet_svg(&view, &under, &over),
@@ -1488,18 +1530,46 @@ mod tests {
         // The first is outside the margin; the second sits on the line.
         let ink = sampled(&[(100.0, 110.0), (300.0, 110.0)]);
         assert_eq!(
-            pick_spot(&spots, (100.0, 30.0), frame, 26.0, &[], &ink),
+            pick_spot(&spots, (100.0, 30.0), frame, 26.0, &[], &ink, None),
             (200.0, 200.0)
         );
         // With the clear spot taken, the inked one is still better than none.
         let taken = [(190.0, 190.0, 310.0, 240.0)];
         assert_eq!(
-            pick_spot(&spots, (100.0, 30.0), frame, 26.0, &taken, &ink),
+            pick_spot(&spots, (100.0, 30.0), frame, 26.0, &taken, &ink, None),
             (150.0, 100.0)
+        );
+        // A plaque tied to a pin gives up the nearer spot when its leader
+        // would run through another plaque.
+        let (pin, between) = ((40.0, 215.0), [(60.0, 195.0, 140.0, 235.0)]);
+        let far = [(200.0, 200.0), (150.0, 60.0)];
+        assert_eq!(
+            leader_crossings(pin, (200.0, 200.0, 300.0, 230.0), &between),
+            1
+        );
+        // The pin's own box, where the leader starts, is not a crossing.
+        let own = (31.0, 206.0, 49.0, 224.0);
+        assert_eq!(
+            leader_crossings(pin, (200.0, 200.0, 300.0, 230.0), &[own]),
+            0
+        );
+        // A box beside its pin needs no leader, so nothing is crossed.
+        assert_eq!(leader(pin, (50.0, 200.0, 150.0, 230.0)), None);
+        assert_eq!(
+            leader_crossings(pin, (50.0, 200.0, 150.0, 230.0), &between),
+            0
+        );
+        assert_eq!(
+            pick_spot(&far, (100.0, 30.0), frame, 26.0, &between, &[], None),
+            (200.0, 200.0)
+        );
+        assert_eq!(
+            pick_spot(&far, (100.0, 30.0), frame, 26.0, &between, &[], Some(pin)),
+            (150.0, 60.0)
         );
         // Nothing fits: the first candidate, pulled inside the margin.
         assert_eq!(
-            pick_spot(&spots[..1], (100.0, 30.0), frame, 26.0, &[], &ink),
+            pick_spot(&spots[..1], (100.0, 30.0), frame, 26.0, &[], &ink, None),
             (26.0, 26.0)
         );
     }
