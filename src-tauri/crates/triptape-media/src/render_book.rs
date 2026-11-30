@@ -60,20 +60,7 @@ impl BookPreset {
     /// the owner's choice. Vendors differ (Shutterfly 111, Snapfish 150,
     /// Mixbook 400), so the owner picks the cap their book allows.
     pub fn page_cap(&self, requested: Option<usize>) -> Result<usize, String> {
-        self.page_cap_from(self.page_range().0, requested)
-    }
-
-    /// [`Self::page_cap`] for a service whose smallest book is `min` pages.
-    pub fn page_cap_from(&self, min: usize, requested: Option<usize>) -> Result<usize, String> {
-        let (_, max) = self.page_range();
-        match requested {
-            None => Ok(max),
-            Some(n) if (min..=MAX_BOOK_PAGES).contains(&n) => Ok(n),
-            Some(n) => Err(format!(
-                "{n} pages is outside {min}-{MAX_BOOK_PAGES} for {}",
-                self.name()
-            )),
-        }
+        BookVendor::Generic.page_cap(*self, requested)
     }
 
     pub fn name(&self) -> &'static str {
@@ -158,18 +145,21 @@ impl BookVendor {
     /// The book's page cap for `preset` on this service, or why it can't be
     /// made: the preset's range first, then the vendor's binding limit.
     pub fn page_cap(&self, preset: BookPreset, requested: Option<usize>) -> Result<usize, String> {
+        let (min, max) = (self.min_pages(preset), self.max_pages());
         // Left to the preset, a book runs to its default length or, on a
         // service that binds fewer pages than that, as long as it binds.
-        let fits = requested.or_else(|| {
-            let (_, default) = preset.page_range();
-            (default > self.max_pages()).then(|| self.max_pages())
-        });
-        let cap = preset.page_cap_from(self.min_pages(preset), fits)?;
-        if cap > self.max_pages() {
+        let cap = requested.unwrap_or_else(|| preset.page_range().1.min(max));
+        if cap < min {
             return Err(format!(
-                "{cap} pages is more than {} binds ({} at most)",
+                "{cap} pages is fewer than {} prints in {} ({min} at least)",
                 self.name(),
-                self.max_pages()
+                preset.name()
+            ));
+        }
+        if cap > max {
+            return Err(format!(
+                "{cap} pages is more than {} binds ({max} at most)",
+                self.name()
             ));
         }
         Ok(cap)
@@ -5014,6 +5004,9 @@ impl CoverArt {
 /// The steps that put the page JPEGs in `vendor`'s editor unchanged.
 fn vendor_steps(vendor: BookVendor, preset: BookPreset, counted: usize) -> String {
     let size = preset.name();
+    let last_page = format!(
+        "Page 1 is alone on the right and page {counted} alone on the left; the inside covers stay blank."
+    );
     let steps: &[&str] = match vendor {
         BookVendor::Shutterfly => &[
             "Start a hard cover photo book in the matching size and choose to make it yourself (no autofill).",
@@ -5034,9 +5027,13 @@ fn vendor_steps(vendor: BookVendor, preset: BookPreset, counted: usize) -> Strin
             "Leave each photo at its smallest zoom, centred.",
         ],
         BookVendor::Cvs => &[
-            "Start a layflat or custom cover photo book in the matching size; cvs.com's editor has 20 pages and cannot add more.",
+            if counted == CVS_MIN_PAGES {
+                "Start a layflat or custom cover photo book in the matching size; cvs.com's editor has 20 pages and cannot add more."
+            } else {
+                "Start a layflat or custom cover photo book in the matching size and add pages to match this export. CVS sells the book as growing to 50 pages, but cvs.com's editor offered only 20 when this was written: check it has room before uploading."
+            },
             "Upload every page_*.jpg, give each page the one-photo, edge-to-edge layout and place them in order.",
-            "Page 1 is alone on the right and page 20 alone on the left; the inside covers stay blank.",
+            &last_page,
             "Leave each photo at its smallest zoom, centred.",
         ],
         BookVendor::Generic => &[
@@ -6882,10 +6879,22 @@ mod tests {
         let (cvs, p2) = (BookVendor::from_flag("cvs").unwrap(), BookPreset::P2);
         assert_eq!(cvs.page_cap(p2, Some(20)), Ok(20));
         assert_eq!(cvs.page_cap(p2, None), Ok(50));
+        assert_eq!(cvs.page_cap(BookPreset::P1, None), Ok(50));
+        assert_eq!(BookVendor::Snapfish.page_cap(p2, None), Ok(80));
         assert!(cvs.page_cap(p2, Some(19)).is_err());
         assert!(cvs.page_cap(p2, Some(51)).is_err());
         assert!(BookVendor::Generic.page_cap(p2, Some(20)).is_err());
         assert!(preflight(cvs.min_pages(p2), 20, &[PageKind::Grid; 20], &[]).is_empty());
+        // The guide names the export's own last page, and only a 20-page
+        // book is told the editor cannot add pages.
+        let short = vendor_steps(cvs, p2, 20);
+        assert!(short.contains("page 20 alone") && short.contains("cannot add more"));
+        let long = vendor_steps(cvs, p2, 50);
+        assert!(long.contains("page 50 alone") && !long.contains("cannot add more"));
+        assert!(cvs
+            .page_cap(p2, Some(19))
+            .unwrap_err()
+            .contains("20 at least"));
     }
 
     #[test]

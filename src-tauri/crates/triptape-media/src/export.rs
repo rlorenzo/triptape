@@ -803,8 +803,8 @@ fn export_inner(
 
     // Validated here too, so a bad cap fails before the free-space check.
     let book_cap = opts
-        .preset
-        .page_cap(opts.book_max_pages)
+        .book_vendor
+        .page_cap(opts.preset, opts.book_max_pages)
         .map_err(crate::MediaError::InvalidArg)?;
 
     std::fs::create_dir_all(out_dir).map_err(|e| crate::MediaError::Io(e.to_string()))?;

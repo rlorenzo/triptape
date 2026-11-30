@@ -780,16 +780,6 @@ fn export_cmd(flags: &HashMap<String, String>) {
             .trim()
             .parse()
             .unwrap_or_else(|_| die("--pages", "want a whole number of pages"));
-        if n > book_vendor.max_pages() {
-            die(
-                "--pages",
-                format!(
-                    "{} binds at most {} pages",
-                    book_vendor.name(),
-                    book_vendor.max_pages()
-                ),
-            );
-        }
         book_vendor
             .page_cap(preset, Some(n))
             .unwrap_or_else(|e| die("--pages", e))
