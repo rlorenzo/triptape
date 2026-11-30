@@ -1930,20 +1930,15 @@ pub fn render_book(
             .and_then(|c| frame_cover(&c, (tw, th), pic_margin, false, &mut fallbacks));
             (back, CoverArt::Sights)
         } else {
-            // The owner's own back, else the route map.
-            // The owner's own back may fill the cover; the titled map may not.
-            let (size, m) = if opts.back_cover_image.is_some() {
-                (pic_inner, pic_margin)
+            // The owner's own back (which may fill the cover), else the
+            // titled route map (which keeps the frame).
+            let (size, m, art) = if opts.back_cover_image.is_some() {
+                (pic_inner, pic_margin, CoverArt::OwnerPicture)
             } else {
-                (inner, margin)
+                (inner, margin, CoverArt::RouteMap)
             };
             let back = make_back_cover(opts, size, &back_cover_jpg, &mut fallbacks)
                 .and_then(|c| frame_cover(&c, (tw, th), m, true, &mut fallbacks));
-            let art = if opts.back_cover_image.is_some() {
-                CoverArt::OwnerPicture
-            } else {
-                CoverArt::RouteMap
-            };
             (back, art)
         };
     let covers = (cover.as_deref(), back_cover.as_deref());
@@ -4330,6 +4325,11 @@ fn frame_cover(
     blur: bool,
     fallbacks: &mut Vec<String>,
 ) -> Option<PathBuf> {
+    // No frame (the owner's `cover_bleed`) and drawn at full size already:
+    // nothing to add, so skip a decode and a second lossy encode.
+    if margin == 0 && image::image_dimensions(path).ok() == Some((tw, th)) {
+        return Some(path.to_path_buf());
+    }
     // Just written upright: no orientation to read.
     let framed = image::open(path)
         .map_err(|e| crate::MediaError::Io(format!("{}: {e}", path.display())))
@@ -4375,8 +4375,8 @@ fn framed_cover(inner: &RgbImage, (tw, th): (u32, u32), margin: u32, blur: bool)
 /// by six.
 const SIGHT_GRIDS: [u32; 5] = [6, 5, 4, 3, 2];
 
-/// Most tiles the sights mosaic holds (six by six).
-const SIGHT_TILES: usize = 36;
+/// Most tiles the sights mosaic holds: its biggest grid.
+const SIGHT_TILES: usize = (SIGHT_GRIDS[0] * SIGHT_GRIDS[0]) as usize;
 
 /// Close-ups of the trip's sights for the back cover, in trip order: the
 /// owner's cover pins first, the tiles left over filled with photos with no
@@ -5538,6 +5538,14 @@ mod tests {
         photos[0].cover_focus = Some(0.5);
         photos[5].cover_focus = Some(0.5);
         assert_eq!(sight_picks(&refs(&photos)), [0, 3, 4, 5]);
+        // Thirty places fill a 5x5 grid; forty fill the biggest, 6x6.
+        let many = |n: i64| -> Vec<BookPhoto> {
+            (0..n)
+                .map(|k| shot(&format!("place {k}"), 0.5, k))
+                .collect()
+        };
+        assert_eq!(sight_picks(&refs(&many(30))).len(), 25);
+        assert_eq!(sight_picks(&refs(&many(40))).len(), SIGHT_TILES);
     }
 
     #[test]
@@ -6952,6 +6960,18 @@ mod tests {
         let bled = framed_cover(&full, (3600, 3600), 0, true);
         assert_eq!(bled.get_pixel(0, 0).0, [200, 10, 10]);
         assert_eq!(bled.get_pixel(3599, 3599).0, [200, 10, 10]);
+        // A full-size cover with no margin is left as written, not re-encoded.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.jpg");
+        save_jpg(&solid(120, 80, Rgb([200, 10, 10])), &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut notes = vec![];
+        assert_eq!(
+            frame_cover(&path, (120, 80), 0, true, &mut notes).as_deref(),
+            Some(path.as_path())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(notes.is_empty());
     }
 
     #[test]

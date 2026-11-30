@@ -920,8 +920,9 @@ fn export_cmd(flags: &HashMap<String, String>) {
         triptape_core::events::Events::load(Path::new(p)).unwrap_or_else(|e| die("events", e))
     });
     let segment_cache = segment_cache_config(flags);
-    // A draft of the film for reviewing an edit: 1080p, fastest encoder.
+    // The book's cover pictures to the edge, with no frame.
     let cover_bleed = flags.get("cover-bleed").is_some_and(|v| v != "false");
+    // A draft of the film for reviewing an edit: 1080p, fastest encoder.
     let draft = flags.get("draft").is_some_and(|v| v != "false");
     // The film's scratch files go beside the output unless moved (to a
     // local disk, when the output is on a network share).
