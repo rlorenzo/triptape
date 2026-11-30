@@ -60,7 +60,12 @@ impl BookPreset {
     /// the owner's choice. Vendors differ (Shutterfly 111, Snapfish 150,
     /// Mixbook 400), so the owner picks the cap their book allows.
     pub fn page_cap(&self, requested: Option<usize>) -> Result<usize, String> {
-        let (min, max) = self.page_range();
+        self.page_cap_from(self.page_range().0, requested)
+    }
+
+    /// [`Self::page_cap`] for a service whose smallest book is `min` pages.
+    pub fn page_cap_from(&self, min: usize, requested: Option<usize>) -> Result<usize, String> {
+        let (_, max) = self.page_range();
         match requested {
             None => Ok(max),
             Some(n) if (min..=MAX_BOOK_PAGES).contains(&n) => Ok(n),
@@ -93,6 +98,9 @@ pub enum BookVendor {
     Shutterfly,
     Snapfish,
     Mixbook,
+    /// CVS Photo's same-day books: 20 pages, which its web editor cannot
+    /// add to. Its trim is unmeasured, so it takes the widest safe zone.
+    Cvs,
 }
 
 /// Where text and key content may sit on a page, as distances from the
@@ -114,6 +122,7 @@ impl BookVendor {
             "shutterfly" => Some(BookVendor::Shutterfly),
             "snapfish" => Some(BookVendor::Snapfish),
             "mixbook" => Some(BookVendor::Mixbook),
+            "cvs" => Some(BookVendor::Cvs),
             _ => None,
         }
     }
@@ -124,6 +133,7 @@ impl BookVendor {
             BookVendor::Shutterfly => "Shutterfly",
             BookVendor::Snapfish => "Snapfish",
             BookVendor::Mixbook => "Mixbook",
+            BookVendor::Cvs => "CVS Photo",
         }
     }
 
@@ -133,13 +143,28 @@ impl BookVendor {
             BookVendor::Generic | BookVendor::Mixbook => MAX_BOOK_PAGES,
             BookVendor::Shutterfly => 111,
             BookVendor::Snapfish => 150,
+            BookVendor::Cvs => CVS_MAX_PAGES,
+        }
+    }
+
+    /// Fewest counted pages the vendor prints in `preset`'s size.
+    pub fn min_pages(&self, preset: BookPreset) -> usize {
+        match self {
+            BookVendor::Cvs => CVS_MIN_PAGES,
+            _ => preset.page_range().0,
         }
     }
 
     /// The book's page cap for `preset` on this service, or why it can't be
     /// made: the preset's range first, then the vendor's binding limit.
     pub fn page_cap(&self, preset: BookPreset, requested: Option<usize>) -> Result<usize, String> {
-        let cap = preset.page_cap(requested)?;
+        // Left to the preset, a book runs to its default length or, on a
+        // service that binds fewer pages than that, as long as it binds.
+        let fits = requested.or_else(|| {
+            let (_, default) = preset.page_range();
+            (default > self.max_pages()).then(|| self.max_pages())
+        });
+        let cap = preset.page_cap_from(self.min_pages(preset), fits)?;
         if cap > self.max_pages() {
             return Err(format!(
                 "{cap} pages is more than {} binds ({} at most)",
@@ -154,7 +179,7 @@ impl BookVendor {
         match self {
             // Shutterfly asks for about 3/4 in on every edge, and cut
             // whole captions that sat 0.1 in from the bottom.
-            BookVendor::Generic | BookVendor::Shutterfly => SafeZone {
+            BookVendor::Generic | BookVendor::Shutterfly | BookVendor::Cvs => SafeZone {
                 edge_in: 0.75,
                 gutter_in: 0.9,
                 cover_in: 0.9,
@@ -197,6 +222,10 @@ impl SafeZone {
 /// Widest a caption line runs (in): about 85 characters of 13 pt serif,
 /// room for three place names on a grid page.
 const MAX_PLATE_IN: f64 = 7.5;
+
+/// CVS Photo's books come with 20 pages and are sold as growing to 50.
+const CVS_MIN_PAGES: usize = 20;
+const CVS_MAX_PAGES: usize = 50;
 
 /// Most pages any supported vendor binds (Mixbook's 400-page limit).
 pub const MAX_BOOK_PAGES: usize = 400;
@@ -943,14 +972,13 @@ pub struct PreflightIssue {
 /// boxes in the headless path; Typst embeds its own fonts) and recorded in
 /// the guide instead of blocking.
 pub fn preflight(
-    preset: BookPreset,
+    min: usize,
     max: usize,
     kinds: &[PageKind],
     placements: &[(usize, DpiVerdict)],
 ) -> Vec<PreflightIssue> {
     let mut issues = vec![];
     let counted = count_pages(kinds);
-    let (min, _) = preset.page_range();
     if counted < min {
         issues.push(PreflightIssue {
             level: "block",
@@ -1809,7 +1837,7 @@ pub fn render_book(
     let flow = book_flow(photos, route_card.is_some(), cap);
     let kinds: Vec<PageKind> = flow.iter().map(|p| p.kind).collect();
     // Page-count caps depend only on the flow: block before any image work.
-    let early: Vec<String> = preflight(opts.preset, cap, &kinds, &[])
+    let early: Vec<String> = preflight(opts.vendor.min_pages(opts.preset), cap, &kinds, &[])
         .into_iter()
         .filter(|i| i.level == "block")
         .map(|i| format!("{} ({} photos)", i.message, photos.len()))
@@ -2219,7 +2247,7 @@ pub fn render_book(
         opts.progress.counted("book", "page", page_no, total_pages);
     }
 
-    let issues = preflight(opts.preset, cap, &kinds, &placements);
+    let issues = preflight(opts.vendor.min_pages(opts.preset), cap, &kinds, &placements);
     let blocks: Vec<&PreflightIssue> = issues.iter().filter(|i| i.level == "block").collect();
     if !blocks.is_empty() {
         let msg = blocks
@@ -5005,6 +5033,12 @@ fn vendor_steps(vendor: BookVendor, preset: BookPreset, counted: usize) -> Strin
             "Give every page a one-photo layout that covers the dotted bleed line, and place the page_*.jpg files in order.",
             "Leave each photo at its smallest zoom, centred.",
         ],
+        BookVendor::Cvs => &[
+            "Start a layflat or custom cover photo book in the matching size; cvs.com's editor has 20 pages and cannot add more.",
+            "Upload every page_*.jpg, give each page the one-photo, edge-to-edge layout and place them in order.",
+            "Page 1 is alone on the right and page 20 alone on the left; the inside covers stay blank.",
+            "Leave each photo at its smallest zoom, centred.",
+        ],
         BookVendor::Generic => &[
             "Create a book in the matching size with as many pages as this export.",
             "Give every page a one-photo, full-bleed layout and place the page_*.jpg files in order.",
@@ -6700,6 +6734,7 @@ mod tests {
             BookVendor::Shutterfly,
             BookVendor::Snapfish,
             BookVendor::Mixbook,
+            BookVendor::Cvs,
         ] {
             let safe = vendor.safe();
             for preset in [BookPreset::P1, BookPreset::P2] {
@@ -6843,6 +6878,14 @@ mod tests {
             Some(BookVendor::Snapfish)
         );
         assert_eq!(BookVendor::from_flag("walgreens"), None);
+        // CVS prints a 20-page book, four short of every other service.
+        let (cvs, p2) = (BookVendor::from_flag("cvs").unwrap(), BookPreset::P2);
+        assert_eq!(cvs.page_cap(p2, Some(20)), Ok(20));
+        assert_eq!(cvs.page_cap(p2, None), Ok(50));
+        assert!(cvs.page_cap(p2, Some(19)).is_err());
+        assert!(cvs.page_cap(p2, Some(51)).is_err());
+        assert!(BookVendor::Generic.page_cap(p2, Some(20)).is_err());
+        assert!(preflight(cvs.min_pages(p2), 20, &[PageKind::Grid; 20], &[]).is_empty());
     }
 
     #[test]
@@ -7498,20 +7541,20 @@ mod tests {
         assert_eq!(dpi_verdict(3000, 3000, 12.0, 12.0), DpiVerdict::Warn);
         assert_eq!(dpi_verdict(2000, 2000, 12.0, 12.0), DpiVerdict::Block);
         let over = vec![PageKind::Grid; 61];
-        let issues = preflight(BookPreset::P1, 60, &over, &[]);
+        let issues = preflight(24, 60, &over, &[]);
         assert!(issues
             .iter()
             .any(|i| i.level == "block" && i.message.contains("cap")));
         // A raised cap lets the same 61 pages through.
-        assert!(preflight(BookPreset::P1, 111, &over, &[]).is_empty());
+        assert!(preflight(24, 111, &over, &[]).is_empty());
         let tiny = vec![PageKind::Hero, PageKind::Closing];
-        let issues = preflight(BookPreset::P1, 60, &tiny, &[]);
+        let issues = preflight(24, 60, &tiny, &[]);
         assert!(issues
             .iter()
             .any(|i| i.level == "block" && i.message.contains("minimum")));
         let ok_kinds = vec![PageKind::Hero; 30];
         let issues = preflight(
-            BookPreset::P1,
+            BookPreset::P1.page_range().0,
             60,
             &ok_kinds,
             &[(3, DpiVerdict::Warn), (5, DpiVerdict::Block)],
