@@ -2723,7 +2723,7 @@ const ASCII_ADVANCE: [u16; 95] = [
 /// (an "M" is three times an "i"), so a heading of capitals and m's that
 /// wraps is told from one as long that fits. Without kerning it reads a
 /// little wide, never narrow.
-fn text_width_em(text: &str) -> f64 {
+pub(crate) fn text_width_em(text: &str) -> f64 {
     let thousandths: u32 = text
         .chars()
         .map(|c| match c {
@@ -3066,10 +3066,10 @@ fn decode_via_ffmpeg(ffmpeg_bin: &str, path: &std::path::Path) -> Option<RgbImag
 }
 
 /// The book's dark ground, behind whole photos, mosaics and maps.
-const PAGE_BG: Rgb<u8> = Rgb([18, 20, 26]);
+pub(crate) const PAGE_BG: Rgb<u8> = Rgb([18, 20, 26]);
 
 /// Print resolution of every page and cover.
-const PX_PER_IN: f64 = 300.0;
+pub(crate) const PX_PER_IN: f64 = 300.0;
 
 /// `inches` in print pixels.
 fn in_px(inches: f64) -> u32 {
@@ -4090,10 +4090,10 @@ fn typst_text_png(
 /// any machine. Typst falls back to the system's fonts for what Source
 /// lacks (Japanese names), so none are named here: naming one a system
 /// lacks only adds a warning.
-const BOOK_SERIF: &str = r#""Source Serif 4""#;
+pub(crate) const BOOK_SERIF: &str = r#""Source Serif 4""#;
 
 /// The sans for datelines and grid captions, with the same fallback.
-const BOOK_SANS: &str = r#""Source Sans 3""#;
+pub(crate) const BOOK_SANS: &str = r#""Source Sans 3""#;
 
 /// Width / height of a cover tile in the 4×3 mosaic above the title band
 /// (882×981 px on a 12-inch cover): faces are checked against it.
@@ -4265,7 +4265,7 @@ fn draw_cover_collage(
 
 /// An owner's picture cropped to the page (`size`) around its centre: the
 /// owner's cover or map is made for it.
-fn page_crop(src: &Path, size: (u32, u32)) -> Result<RgbImage, crate::MediaError> {
+pub(crate) fn page_crop(src: &Path, size: (u32, u32)) -> Result<RgbImage, crate::MediaError> {
     open_oriented(src)
         .map(|img| {
             let img = img.to_rgb8();
@@ -4500,7 +4500,7 @@ fn make_back_cover(
     save_cover(made, out, "back cover", fallbacks)
 }
 
-fn save_jpg(img: &RgbImage, out: &Path) -> Result<(), crate::MediaError> {
+pub(crate) fn save_jpg(img: &RgbImage, out: &Path) -> Result<(), crate::MediaError> {
     let f = std::fs::File::create(out)
         .map_err(|e| crate::MediaError::Io(format!("save {}: {e}", out.display())))?;
     image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 90)

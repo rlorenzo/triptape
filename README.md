@@ -57,7 +57,41 @@ cargo run -p triptape-media --bin triptape -- edit --db trip.db --exclude IMG_04
 # Collages: play a photo on its own (--unsolo undoes it), or join two
 # neighbouring film photos of one day into one collage (--unjoin undoes it).
 cargo run -p triptape-media --bin triptape -- edit --db trip.db --solo IMG_0899.HEIC --join IMG_1870.HEIC IMG_7072.HEIC --list
+# A print-ready dust jacket for a hardcover book, from its two cover pictures
+# alone (no library needed). Sizes in inches, measured from the bound book.
+cargo run -p triptape-media --bin triptape -- jacket --front out/book/cover.jpg --back out/book/back-cover.jpg --title 2018 --out out/jacket --spine 0.65 --board-width 11.30 --board-height 8.77
 ```
+
+## Making a dust jacket
+
+`jacket` wraps a hardcover book (for example one printed with a stock
+cover) in a jacket made from the book's own `cover.jpg` and
+`back-cover.jpg`. It writes `jacket.pdf` (one sheet: trim plus 0.125 in
+bleed plus a slug with crop marks and dashed fold ticks; `--no-marks` drops
+the slug), `jacket-preview.jpg` and `JACKET-GUIDE.txt` (the sizes used and
+where each fold falls from the left trim edge).
+
+Left to right the sheet reads back flap | back panel | spine | front panel |
+front flap. Each picture is cropped about its centre to fill its panel and
+runs 0.125 in past its folds. The spine carries `--title` reading top to
+bottom on the book's dark page colour, unless the spine is too thin for
+7 pt type. Flaps are plain unless you pass `--front-flap-text` or
+`--back-flap-text`; text keeps 0.25 in from folds and trim.
+
+Measure the book first. The defaults (board 11.30 x 8.77 in, spine 0.65 in,
+3 in flaps, 0.125 in ease per panel) are estimates for an 11 x 8.5 in
+landscape book of about 20 pages.
+
+1. Spine: across the closed spine, cover to cover, with calipers (`--spine`).
+2. Board width: spine hinge to fore edge of the front board (`--board-width`).
+3. Board height: top to bottom of the board (`--board-height`).
+4. Wrap a paper strip round the closed book from fore edge to fore edge;
+   flat, it should measure 2 x (board width + ease) + spine. Adjust `--ease`.
+
+Print a plain-paper mock-up, fold it round the book and check the folds
+before the real print. The sheet is about 30 in wide, so it needs
+wide-format printing at 100% scale. About 100 lb gloss or satin text with
+matte film lamination wears well; score all four folds before folding.
 
 Optional local models (nothing is downloaded by the app or the build):
 
