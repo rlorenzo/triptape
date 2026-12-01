@@ -309,9 +309,17 @@ def cmd_run(args):
             old = {i["file"]: i for i in json.load(f).get("items", [])}
     for d in ("orig", "site/img"):
         os.makedirs(os.path.join(work, d), exist_ok=True)
+    # Re-running into the same work dir adds to it: a photo keeps its key.
+    used = {i["key"] for i in old.values()}
     items = []
-    for n, r in enumerate(todo):
-        key = f"p{n:03d}"
+    for r in todo:
+        prior_item = old.get(r["file"])
+        if prior_item:
+            key = prior_item["key"]
+        else:
+            key = next(f"p{n:03d}" for n in range(len(used) + 1)
+                       if f"p{n:03d}" not in used)
+            used.add(key)
         src = os.path.join(folder, r["file"])
         orig = os.path.join(work, "orig", key + ".png")
         # Both outputs have the rotation baked in.
@@ -331,11 +339,14 @@ def cmd_run(args):
             results[m] = {"path": os.path.relpath(dst, work),
                           "web": os.path.relpath(web, os.path.join(work, "site")),
                           "w": s[0], "h": s[1]}
-        prior = old.get(r["file"], {}).get("results", {})
+        prior = (prior_item or {}).get("results", {})
         items.append({"key": key, "file": r["file"], "w": ow, "h": oh,
                       "results": {**prior, **results}})
+    done = {i["file"] for i in items}
+    items = [i for i in old.values() if i["file"] not in done] + items
+    all_models = list(dict.fromkeys(m for i in items for m in i["results"]))
     meta = {"folder": folder, "threshold": args.threshold,
-            "method": args.method, "models": models, "items": items}
+            "method": args.method, "models": all_models, "items": items}
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
     write_site(work, meta, args.title)
