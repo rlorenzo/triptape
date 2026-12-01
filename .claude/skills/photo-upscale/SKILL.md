@@ -15,8 +15,8 @@ Tool: `scripts/upscale-photos.py` (Python 3 stdlib, plus ffmpeg and exiftool). T
 python3 scripts/upscale-photos.py check PHOTOS_DIR --book RUN/book/book.json --cover COVER_PIN_FILES... --json
 ```
 
-- `--book` reads `pages[].photos[]` and cover entries from a rendered `book.json`. Before a first render there is none: pass `--files` / `--list`, or no selection to check the whole folder.
-- Pinned cover tiles are printed too; pass them with `--cover` if `book.json` does not list them.
+- `--book` reads `pages[].photos[].file` from a rendered `book.json`. Before a first render there is none: pass `--files` / `--list`, or no selection to check the whole folder.
+- Photos pinned to the cover (and back cover) are printed too, but `book.json` does not list them (its `cover` is the rendered image). Pass them with `--cover`.
 - Low res means a long side under 2600 px (`--threshold`). Exit 1 means some are low, 0 none, 2 a usage error. The JSON lists `low[]` with `file`, `w`, `h`.
 - The render's own preflight is separate: it warns at 200 to 299 dpi at the slot and blocks below 200 dpi. This check is earlier and stricter, on purpose.
 

@@ -14,8 +14,8 @@ Subcommands (see .claude/skills/photo-upscale/SKILL.md for the workflow):
          Install approved results into FOLDER. The previous copy goes to the
          sibling folder FOLDER-preupscale and is never overwritten.
 
-Selection (check, run, apply): --book reads pages[].photos[] and any cover
-entries from a rendered book.json; --cover and --files add names; with none
+Selection (check, run, apply): --book reads pages[].photos[].file from a
+rendered book.json (cover pins are not in it); --cover and --files add names; with none
 of these every image in FOLDER is considered.
 
 Needs ffmpeg (run) and exiftool (apply). Upscayl is only needed for
@@ -108,12 +108,15 @@ def image_size(path):
     """Upright (width, height) in pixels, or None if it cannot be read."""
     try:
         with open(path, "rb") as f:
-            head = f.read(1 << 20)
+            head = f.read(1 << 16)
+            if head[:8] == b"\x89PNG\r\n\x1a\n":
+                return struct.unpack(">II", head[16:24])
+            j = _jpeg_size(head)
+            if j is None and head[:2] == b"\xff\xd8":
+                # A large EXIF thumbnail can push the frame header past 64 KiB.
+                j = _jpeg_size(head + f.read((1 << 20) - len(head)))
     except OSError:
         return None
-    if head[:8] == b"\x89PNG\r\n\x1a\n":
-        return struct.unpack(">II", head[16:24])
-    j = _jpeg_size(head)
     if j:
         w, h, o = j
         return (h, w) if o in (5, 6, 7, 8) else (w, h)
@@ -144,62 +147,41 @@ def _is_image(name):
     return name.lower().endswith(IMAGE_EXT) and not name.startswith(".")
 
 
+def _photo_name(x):
+    """Bare file name of a photo reference (FILE, FILE@x,y or {"file": ...})."""
+    if isinstance(x, dict):
+        x = x.get("file")
+    return os.path.basename(x.split("@")[0]) if isinstance(x, str) else None
+
+
 def book_files(book_path):
-    """File names a rendered book.json prints: pages[].photos[] and covers."""
+    """File names a rendered book.json prints: pages[].photos[].file. Its
+    cover and back_cover are rendered images, not photos; the photos pinned
+    to the cover are not recorded there, so pass them with --cover."""
     with open(book_path, encoding="utf-8") as f:
         book = json.load(f)
-    out = []
-
-    def add(x):
-        if isinstance(x, dict):
-            x = x.get("file")
-        if isinstance(x, str):
-            out.append(os.path.basename(x.split("@")[0]))
-
-    for page in book.get("pages", []):
-        for x in page.get("photos", []):
-            add(x)
-    for key, val in book.items():
-        if "cover" in key.lower():
-            _walk_cover(val, add)
-    return out
+    refs = [x for page in book.get("pages", []) for x in page.get("photos", [])]
+    return [n for n in map(_photo_name, refs) if n]
 
 
-def _walk_cover(val, add):
-    if isinstance(val, dict):
-        if "file" in val:
-            add(val)
-        for v in val.values():
-            if isinstance(v, (dict, list)):
-                _walk_cover(v, add)
-    elif isinstance(val, list):
-        for v in val:
-            if isinstance(v, str):
-                add(v)
-            else:
-                _walk_cover(v, add)
-    elif isinstance(val, str):
-        add(val)
+def has_selection(args):
+    return bool(args.book or args.cover or args.files or args.list)
 
 
 def select_files(args):
-    """Ordered, de-duplicated names selected by --book/--cover/--files/--list."""
+    """Ordered, de-duplicated names selected by --book/--cover/--files/--list;
+    every image in the folder when none is given."""
+    if not has_selection(args):
+        return sorted(n for n in os.listdir(args.folder) if _is_image(n))
     names = []
     if args.book:
         names += book_files(args.book)
-    names += [os.path.basename(c.split("@")[0]) for c in args.cover or []]
+    names += [_photo_name(c) for c in args.cover or []]
     names += [os.path.basename(f) for f in args.files or []]
     if args.list:
         with open(args.list, encoding="utf-8") as f:
             names += [os.path.basename(x.strip()) for x in f if x.strip()]
-    if not (args.book or args.cover or args.files or args.list):
-        names = sorted(n for n in os.listdir(args.folder) if _is_image(n))
-    seen, out = set(), []
-    for n in names:
-        if n not in seen:
-            seen.add(n)
-            out.append(n)
-    return out
+    return list(dict.fromkeys(names))
 
 
 def measure(folder, names, threshold):
@@ -255,34 +237,41 @@ def ffmpeg(*a):
     sh(["ffmpeg", "-v", "error", "-y", *a])
 
 
-def web_scale(w, h):
-    return f"scale={WEB_LONG}:-2:flags=lanczos" if w >= h else \
-        f"scale=-2:{WEB_LONG}:flags=lanczos"
+# Fit (enlarging if need be) into a WEB_LONG box, whatever the orientation.
+WEB_VF = (f"scale={WEB_LONG}:{WEB_LONG}:force_original_aspect_ratio=decrease:"
+          "force_divisible_by=2:flags=lanczos")
+
+
+def encode(src, vf, dst, web):
+    """One decode of src: dst at print quality through vf, web for the page."""
+    ffmpeg("-i", src, "-vf", vf, "-q:v", "2", dst,
+           "-vf", WEB_VF, "-q:v", "3", web)
 
 
 def model_dir(model):
     return model.replace("/", "_")
 
 
-def upscale_one(args, orig_png, ow, oh, model, dst_jpg, tmp_png):
+def upscale_one(args, orig_png, long, model, dst_jpg, web_jpg):
+    """Enlarge orig_png (long side `long`) into dst_jpg plus its web copy."""
     if model == "lanczos":
-        long = max(ow, oh)
         if long >= args.lanczos_long:
             vf = "null"
         else:
             f = args.lanczos_long / long
             vf = f"scale=trunc(iw*{f:.6f}/2)*2:-2:flags=lanczos,unsharp=5:5:0.6"
-        ffmpeg("-i", orig_png, "-vf", vf, "-q:v", "2", dst_jpg)
+        encode(orig_png, vf, dst_jpg, web_jpg)
         return
+    tmp_png = os.path.splitext(dst_jpg)[0] + ".png"
     r = subprocess.run(
         [args.upscayl_bin, "-i", orig_png, "-o", tmp_png, "-m",
          args.upscayl_models, "-n", model, "-s", "4", "-f", "png"],
         capture_output=True, text=True)
     if r.returncode or not os.path.exists(tmp_png):
         raise Fail(f"upscayl failed on {orig_png}: {r.stderr.strip()[:300]}")
-    cap = args.max_long / max(ow * 4, oh * 4)
+    cap = args.max_long / (4 * long)
     vf = f"scale=iw*{cap:.6f}:-2:flags=lanczos" if cap < 1 else "null"
-    ffmpeg("-i", tmp_png, "-vf", vf, "-q:v", "2", dst_jpg)
+    encode(tmp_png, vf, dst_jpg, web_jpg)
     os.remove(tmp_png)
 
 
@@ -325,21 +314,22 @@ def cmd_run(args):
         key = f"p{n:03d}"
         src = os.path.join(folder, r["file"])
         orig = os.path.join(work, "orig", key + ".png")
-        ffmpeg("-i", src, "-frames:v", "1", orig)  # bakes rotation in
+        # Both outputs have the rotation baked in.
+        ffmpeg("-i", src, "-frames:v", "1", orig, "-frames:v", "1",
+               "-vf", WEB_VF, "-q:v", "3",
+               os.path.join(work, "site", "img", f"{key}-orig.jpg"))
         ow, oh = image_size(orig)
-        ffmpeg("-i", orig, "-vf", web_scale(ow, oh), "-q:v", "3",
-               os.path.join(work, "site/img", f"{key}-orig.jpg"))
         results = {}
         for m in models:
             md = os.path.join(work, "up", model_dir(m))
             os.makedirs(md, exist_ok=True)
             dst = os.path.join(md, key + ".jpg")
+            web = os.path.join(work, "site", "img", f"{key}-{model_dir(m)}.jpg")
             print(f"{r['file']} ({ow}x{oh}) -> {m}", flush=True)
-            upscale_one(args, orig, ow, oh, m, dst, os.path.join(md, key + ".png"))
-            ffmpeg("-i", dst, "-vf", web_scale(ow, oh), "-q:v", "3",
-                   os.path.join(work, "site/img", f"{key}-{model_dir(m)}.jpg"))
+            upscale_one(args, orig, max(ow, oh), m, dst, web)
             s = image_size(dst)
             results[m] = {"path": os.path.relpath(dst, work),
+                          "web": os.path.relpath(web, os.path.join(work, "site")),
                           "w": s[0], "h": s[1]}
         prior = old.get(r["file"], {}).get("results", {})
         items.append({"key": key, "file": r["file"], "w": ow, "h": oh,
@@ -395,7 +385,6 @@ textarea{width:100%;height:5rem;font:12px monospace;margin-top:8px;display:none}
 <div class="sum"><span id="count">0 approved</span><button id="copy">Copy approved list</button><span class="note">Paste it back to Claude to install the approved photos.</span><textarea id="out" readonly></textarea></div>
 <script>
 const ITEMS=__ITEMS__;
-const MODELS=__MODELS__;
 const KEY="upscale-approved:"+location.pathname;
 let st={};try{st=JSON.parse(localStorage.getItem(KEY)||"{}")}catch(e){}
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}
@@ -414,7 +403,7 @@ ITEMS.forEach(it=>{
   const cmp=c.querySelector(".cmp"),bot=c.querySelector(".bot"),top=c.querySelector(".top img"),tag=c.querySelector(".tag.r"),h=c.querySelector(".hdl"),bar=c.querySelector(".bar");
   bot.src="img/"+it.key+"-orig.jpg";
   let link;
-  const setModel=m=>{s.model=m;top.src="img/"+it.key+"-"+m.replace(/\\//g,"_")+".jpg";tag.textContent=m;
+  const setModel=m=>{s.model=m;top.src=it.results[m].web;tag.textContent=m;
     link.href="../"+it.results[m].path;link.textContent="Open full size ("+it.results[m].w+"\\u00d7"+it.results[m].h+")";
     bar.querySelectorAll("[data-m]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.m===m));save()};
   if(ms.length>1)ms.forEach(m=>{const b=document.createElement("button");b.dataset.m=m;b.textContent=m;b.onclick=()=>setModel(m);bar.append(b)});
@@ -445,7 +434,6 @@ save();
 def write_site(work, meta, title=None):
     title = title or "Upscale comparison"
     models = meta["models"]
-    note = ""
     if models == ["lanczos"]:
         note = ("These use a plain enlarge with light sharpening (no AI), "
                 "so they stay soft; print them smaller.")
@@ -453,12 +441,10 @@ def write_site(work, meta, title=None):
         note = "Pick a model with the buttons under each photo."
     else:
         note = f"Model: {models[0]}."
-    items = [{"key": i["key"], "file": i["file"], "w": i["w"], "h": i["h"],
-              "results": i["results"]} for i in meta["items"]]
+    items = meta["items"]
     page = (PAGE.replace("__TITLE__", html.escape(title))
             .replace("__N__", str(len(items)))
             .replace("__MODELNOTE__", html.escape(note))
-            .replace("__MODELS__", _js(models))
             .replace("__ITEMS__", _js(items)))
     with open(os.path.join(work, "site", "index.html"), "w",
               encoding="utf-8") as f:
@@ -484,8 +470,7 @@ def cmd_apply(args):
             wanted = [(a["file"], a.get("model") or args.model)
                       for a in json.load(f)]
     else:
-        names = select_files(args) if (args.book or args.cover or args.files
-                                       or args.list) else list(by_file)
+        names = select_files(args) if has_selection(args) else list(by_file)
         wanted = [(n, args.model) for n in names if n in by_file]
     if not wanted:
         raise Fail("Nothing to apply: no approved or selected photo is in "
@@ -521,14 +506,13 @@ def cmd_apply(args):
             continue
         shutil.copy2(dst, saved)
         new = dst + ".new.jpg"
-        shutil.copy(src, new)
         try:
+            shutil.copy(src, new)
             # Pixels are upright now: copy dates, GPS and camera from the
-            # previous copy, then force Orientation to 1.
+            # previous copy and force Orientation to 1.
             sh(["exiftool", "-q", "-q", "-overwrite_original", "-TagsFromFile",
-                saved, "-AllDates", "-gps:all", "-Make", "-Model", new])
-            sh(["exiftool", "-q", "-q", "-overwrite_original", "-n",
-                "-Orientation=1", new])
+                saved, "-AllDates", "-gps:all", "-Make", "-Model",
+                "-Orientation#=1", new])
             os.replace(new, dst)
         finally:
             if os.path.exists(new):
@@ -598,10 +582,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         return args.fn(args)
-    except Fail as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    except OSError as e:
+    except (Fail, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 

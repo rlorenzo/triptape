@@ -32,8 +32,9 @@ class CheckTests(unittest.TestCase):
         make_jpeg(os.path.join(self.d, "big.jpg"), 3000, 2000)
         self.book = os.path.join(self.d, "book.json")
         with open(self.book, "w") as f:
-            json.dump({"pages": [{"photos": [{"file": "small.jpg"}, "big.jpg"]}],
-                       "cover": {"pins": [{"file": "small.jpg"}]}}, f)
+            json.dump({"pages": [{"photos": [{"file": "small.jpg"}, {"file": "big.jpg"},
+                                              {"file": "small.jpg"}]}],
+                       "cover": "cover.jpg"}, f)
 
     def tearDown(self):
         shutil.rmtree(self.d)
@@ -45,6 +46,8 @@ class CheckTests(unittest.TestCase):
     def test_book_files_dedup(self):
         self.assertEqual(up.book_files(self.book),
                          ["small.jpg", "big.jpg", "small.jpg"])
+        self.assertEqual(up.image_size(os.path.join(self.d, "big.jpg")),
+                         (3000, 2000))
 
     def test_check_exit_codes(self):
         self.assertEqual(up.main(["check", self.d, "--book", self.book,
