@@ -530,7 +530,7 @@ def cmd_apply(args):
 
 def add_selection(p):
     p.add_argument("folder", help="photos folder (the one the book reads)")
-    p.add_argument("--book", help="rendered book.json (pages and covers)")
+    p.add_argument("--book", help="rendered book.json (pages[].photos[].file)")
     p.add_argument("--cover", nargs="*", help="cover/pinned photo names "
                    "(FILE or FILE@x,y)")
     p.add_argument("--files", nargs="*", help="photo names in the folder")
