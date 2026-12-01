@@ -57,7 +57,9 @@
 //! photos (trips, days out and stretches of everyday moments, each with a
 //! share of the book in pages). Edit it, then `export --only book --events
 //! events.json`: the book is told event by event, holds only photos taken
-//! during one, and has no route map.
+//! during one, and has no route map. `export --only video --events
+//! events.json` makes the year's film the same way: each event opens on its
+//! dates and name, and the film has no route recap.
 //!
 //! `scan` and `export` take `--ffmpeg`, `--ffprobe` (and `export` `--typst`)
 //! paths; without them each tool comes from `TRIPTAPE_FFMPEG` and friends,
