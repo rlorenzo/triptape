@@ -551,6 +551,10 @@ impl LocalModels {
     /// copy, never the full-resolution frame: cached thumbnails already
     /// are; pass `original` when `pixels` is the decoded source file, which
     /// is then shrunk to thumbnail size and turned by its EXIF rotation.
+    /// The score is taken from that same thumbnail-sized copy: sharpness is
+    /// calibrated at [`proxies::THUMB_LONG_EDGE`], and at full resolution a
+    /// crisp photo's neighbouring pixels barely differ, so nearly every
+    /// original read "soft/blurry" and lost its smile and face bonuses.
     /// `None` pixels get the neutral fallback score. Pure per-file work.
     pub fn analyze_still(
         &self,
@@ -558,22 +562,23 @@ impl LocalModels {
         pixels: Option<&DynamicImage>,
         original: bool,
     ) -> Analysis {
-        let found = match pixels {
-            Some(p) if original && self.any() => {
-                let small = p.thumbnail(proxies::THUMB_LONG_EDGE, proxies::THUMB_LONG_EDGE);
-                self.analyze(&match a.rotation_deg {
-                    90 => small.rotate90(),
-                    180 => small.rotate180(),
-                    270 => small.rotate270(),
-                    _ => small,
-                })
+        let small = pixels.filter(|_| original).map(|p| {
+            let small = p.thumbnail(proxies::THUMB_LONG_EDGE, proxies::THUMB_LONG_EDGE);
+            match a.rotation_deg {
+                90 => small.rotate90(),
+                180 => small.rotate180(),
+                270 => small.rotate270(),
+                _ => small,
             }
-            Some(p) => self.analyze(p),
-            None => PhotoAnalysis::default(),
+        });
+        let scored = small.as_ref().or(pixels);
+        let found = match scored {
+            Some(p) if self.any() => self.analyze(p),
+            _ => PhotoAnalysis::default(),
         };
         let signals = score::StorySignals::for_asset(a).with_faces(found.faces);
         Analysis {
-            score: score::score_still_or_fallback(pixels, &signals),
+            score: score::score_still_or_fallback(scored, &signals),
             phash: pixels.map(hash::average_hash_from_image),
             embedding: found.embedding,
             faces: found.faces,
@@ -700,6 +705,31 @@ mod tests {
         let none = m.analyze_still(&a, None, false);
         assert_eq!(none.phash, None);
         assert_eq!(none.score.total, score::fallback_score().total);
+    }
+
+    #[test]
+    fn a_crisp_original_is_scored_at_thumbnail_size() {
+        // Sharp 40 px blocks: at full size only one pixel pair in forty
+        // differs, which used to read "soft/blurry"; shrunk to thumbnail
+        // size the same picture is crisp.
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(1600, 1200, |x, y| {
+            let v = if ((x / 40) * 7 + (y / 40) * 13) % 3 == 0 {
+                30
+            } else {
+                220
+            };
+            image::Rgb([v, v, v])
+        }));
+        let a = Asset::new("a", "/t/a.jpg".into(), AssetKind::Photo);
+        let got = LocalModels::none().analyze_still(&a, Some(&img), true);
+        assert!(
+            !got.score.reasons.iter().any(|r| r == "soft/blurry"),
+            "{:?}",
+            got.score.reasons
+        );
+        // A cached thumbnail is scored as it is.
+        let full = LocalModels::none().analyze_still(&a, Some(&img), false);
+        assert!(full.score.reasons.iter().any(|r| r == "soft/blurry"));
     }
 
     #[test]
