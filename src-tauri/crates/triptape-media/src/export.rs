@@ -87,7 +87,9 @@ pub struct ExportOptions {
     /// The owner's events, for a year in review: the book is told event by
     /// event (not day by day), holds only photos taken during one, shares
     /// its pages among them as the owner weighed them, and has no route
-    /// map. The film and reels are unaffected.
+    /// map. The film likewise opens each event with its dates and name,
+    /// leaves out days no event covers and has no route. Reels are
+    /// unaffected.
     pub events: Option<triptape_core::events::Events>,
 }
 
@@ -882,6 +884,19 @@ fn export_inner(
             reason: elig.video_reason.clone(),
         });
     } else {
+        // A year in review: the film is told event by event too.
+        let film_plan = opts.events.as_ref().map(|ev| {
+            let (film, dropped) = triptape_core::events::film_plan(plan, assets, ev);
+            if dropped > 0 {
+                report.fallbacks.push(format!(
+                    "video: {dropped} shots were taken on days outside every event and are left out"
+                ));
+            }
+            film
+        });
+        let plan = film_plan.as_ref().unwrap_or(plan);
+        // A year's travels are not one route.
+        let map_card = map_card.as_deref().filter(|_| film_plan.is_none());
         let resolved: Vec<ResolvedEntry> = plan
             .hero
             .iter()
@@ -896,7 +911,7 @@ fn export_inner(
             caps,
             plan,
             &resolved,
-            map_card.as_deref(),
+            map_card,
             &scratch.join("video"),
             &staged_video.join(&film_name),
             &VideoOptions {

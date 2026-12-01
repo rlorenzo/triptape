@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geo::haversine_m;
 use crate::itinerary::{asset_day, parse_date};
-use crate::types::{Asset, AssetKind};
+use crate::types::{Asset, AssetKind, Chapter, Plan};
 
 /// One section of the book: every photo taken on its `dates`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -602,6 +602,62 @@ pub fn draft(
     Events::new(events).ok()
 }
 
+/// The film of a year in review, told event by event.
+///
+/// A trip's film runs day by day, with "Day 286" lower thirds, and ends on
+/// the route it drew. A year's film gets one chapter per event instead, in
+/// the file's order, each opening on its dates over its name
+/// (`November 9–15` / `Chicago`). Shots taken on a day no event covers are
+/// left out, and so is the route: a year's travels drawn as one line say
+/// nothing. Returns the film's plan and how many shots it left out.
+pub fn film_plan(plan: &Plan, assets: &[Asset], events: &Events) -> (Plan, usize) {
+    let event_of: HashMap<&str, usize> = assets
+        .iter()
+        .filter_map(|a| Some((a.id.as_str(), events.index_of(asset_day(a)?)?)))
+        .collect();
+    let mut out = plan.clone();
+    let before = out.hero.len();
+    out.hero
+        .retain(|e| event_of.contains_key(e.asset_id.as_str()));
+    let dropped = before - out.hero.len();
+    // Stable: within an event the plan's own order (and the owner's moves)
+    // stands.
+    out.hero.sort_by_key(|e| event_of[e.asset_id.as_str()]);
+    let with_year = events
+        .whole_span()
+        .is_some_and(|(a, b)| a.year() != b.year());
+    let mut members: Vec<Vec<String>> = vec![vec![]; events.events.len()];
+    for id in plan.chapters.iter().flat_map(|c| &c.asset_ids) {
+        if let Some(&i) = event_of.get(id.as_str()) {
+            members[i].push(id.clone());
+        }
+    }
+    let shown: std::collections::HashSet<usize> = out
+        .hero
+        .iter()
+        .map(|e| event_of[e.asset_id.as_str()])
+        .collect();
+    out.chapters = (0..events.events.len())
+        .filter(|i| shown.contains(i))
+        .map(|i| {
+            let name = events.events[i].name.trim();
+            let dates = dates_label(&events.spans_of(i), with_year);
+            let name = (!name.is_empty()).then(|| name.to_string());
+            Chapter {
+                title: name.clone().or_else(|| dates.clone()).unwrap_or_default(),
+                asset_ids: std::mem::take(&mut members[i]),
+                place: name,
+                day_index: None,
+                date_label: dates,
+                film_place: None,
+                film_place_changes: vec![],
+            }
+        })
+        .collect();
+    out.map_polyline.clear();
+    (out, dropped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +858,82 @@ mod tests {
     fn nothing_dated_drafts_nothing() {
         let a = Asset::new("a", PathBuf::from("/tmp/a.jpg"), AssetKind::Photo);
         assert_eq!(draft(&[a], &HashMap::new(), None, 54), None);
+    }
+    #[test]
+    fn the_film_is_told_event_by_event() {
+        use crate::types::{MusicPick, PlanEntry, Rendition};
+        let ev = events(
+            r#"{"events":[
+                {"name":"Chicago","dates":["2015-11-09/2015-11-15"]},
+                {"name":"","dates":["2015-06-23"]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut assets = shots("park", date(2015, 6, 23), 2, Some(PARK));
+        assets.extend(shots("stray", date(2015, 7, 4), 1, None));
+        assets.extend(shots("chi", date(2015, 11, 10), 2, None));
+        let entry = |id: &str| PlanEntry {
+            asset_id: id.into(),
+            window: 0,
+            content_hash: None,
+            size_bytes: 0,
+            mtime: 0,
+            rendition: Rendition::Still,
+        };
+        let chapter = |ids: &[&str]| Chapter {
+            title: "t".into(),
+            asset_ids: ids.iter().map(|s| s.to_string()).collect(),
+            day_index: Some(1),
+            ..Default::default()
+        };
+        let plan = Plan {
+            plan_version: 1,
+            schema_version: Plan::SCHEMA_VERSION,
+            hero: ["park0", "stray0", "chi0", "park1", "chi1"]
+                .map(entry)
+                .to_vec(),
+            reel_selects: vec![],
+            chapters: vec![
+                chapter(&["park0", "park1"]),
+                chapter(&["stray0"]),
+                chapter(&["chi0", "chi1"]),
+            ],
+            captions: Default::default(),
+            collage: Default::default(),
+            map_polyline: vec![(0.0, 0.0)],
+            music: MusicPick {
+                track: String::new(),
+                rationale: String::new(),
+            },
+            cover: Default::default(),
+            crop: Default::default(),
+            frame: Default::default(),
+            still: Default::default(),
+            book: Default::default(),
+            closing: Default::default(),
+            book_layout: Default::default(),
+        };
+        let (film, dropped) = film_plan(&plan, &assets, &ev);
+        assert_eq!(dropped, 1, "the day no event covers is left out");
+        let order: Vec<&str> = film.hero.iter().map(|e| e.asset_id.as_str()).collect();
+        assert_eq!(
+            order,
+            ["chi0", "chi1", "park0", "park1"],
+            "events in file order"
+        );
+        let heads: Vec<_> = film
+            .chapters
+            .iter()
+            .map(|c| (c.date_label.as_deref(), c.place.as_deref(), c.day_index))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                (Some("November 9\u{2013}15"), Some("Chicago"), None),
+                (Some("June 23"), None, None)
+            ]
+        );
+        assert_eq!(film.chapters[0].asset_ids, ["chi0", "chi1"]);
+        assert!(film.map_polyline.is_empty(), "no route for a year");
     }
 }
