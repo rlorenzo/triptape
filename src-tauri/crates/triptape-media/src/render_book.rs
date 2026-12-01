@@ -2723,7 +2723,7 @@ const ASCII_ADVANCE: [u16; 95] = [
 /// (an "M" is three times an "i"), so a heading of capitals and m's that
 /// wraps is told from one as long that fits. Without kerning it reads a
 /// little wide, never narrow.
-fn text_width_em(text: &str) -> f64 {
+pub(crate) fn text_width_em(text: &str) -> f64 {
     let thousandths: u32 = text
         .chars()
         .map(|c| match c {
@@ -2963,7 +2963,7 @@ fn caption_of(p: &BookPhoto) -> Vec<String> {
 /// The image at `path`, upright. The image crate ignores EXIF orientation
 /// (the FFmpeg/sips decode path orients its output), so portrait JPEGs
 /// would print sideways without this.
-fn open_oriented(path: &Path) -> image::ImageResult<image::DynamicImage> {
+pub(crate) fn open_oriented(path: &Path) -> image::ImageResult<image::DynamicImage> {
     let img = image::open(path)?;
     Ok(
         match triptape_core::metadata::read_image_exif(path).orientation {
@@ -3066,13 +3066,13 @@ fn decode_via_ffmpeg(ffmpeg_bin: &str, path: &std::path::Path) -> Option<RgbImag
 }
 
 /// The book's dark ground, behind whole photos, mosaics and maps.
-const PAGE_BG: Rgb<u8> = Rgb([18, 20, 26]);
+pub(crate) const PAGE_BG: Rgb<u8> = Rgb([18, 20, 26]);
 
 /// Print resolution of every page and cover.
 const PX_PER_IN: f64 = 300.0;
 
 /// `inches` in print pixels.
-fn in_px(inches: f64) -> u32 {
+pub(crate) fn in_px(inches: f64) -> u32 {
     (inches * PX_PER_IN).round() as u32
 }
 
@@ -4090,10 +4090,10 @@ fn typst_text_png(
 /// any machine. Typst falls back to the system's fonts for what Source
 /// lacks (Japanese names), so none are named here: naming one a system
 /// lacks only adds a warning.
-const BOOK_SERIF: &str = r#""Source Serif 4""#;
+pub(crate) const BOOK_SERIF: &str = r#""Source Serif 4""#;
 
 /// The sans for datelines and grid captions, with the same fallback.
-const BOOK_SANS: &str = r#""Source Sans 3""#;
+pub(crate) const BOOK_SANS: &str = r#""Source Sans 3""#;
 
 /// Width / height of a cover tile in the 4×3 mosaic above the title band
 /// (882×981 px on a 12-inch cover): faces are checked against it.
@@ -4267,16 +4267,18 @@ fn draw_cover_collage(
 /// owner's cover or map is made for it.
 fn page_crop(src: &Path, size: (u32, u32)) -> Result<RgbImage, crate::MediaError> {
     open_oriented(src)
-        .map(|img| {
-            let img = img.to_rgb8();
-            let (sw, sh) = (
-                f64::from(img.width().max(1)),
-                f64::from(img.height().max(1)),
-            );
-            let window = focus_window(sw, sh, f64::from(size.0), f64::from(size.1), (0.5, 0.5));
-            crop_window(&img, window, size.0, size.1)
-        })
+        .map(|img| centre_crop(&img.to_rgb8(), size))
         .map_err(|e| crate::MediaError::Io(format!("{}: {e}", src.display())))
+}
+
+/// `img` cover-fitted to `size` around its centre.
+pub(crate) fn centre_crop(img: &RgbImage, size: (u32, u32)) -> RgbImage {
+    let (sw, sh) = (
+        f64::from(img.width().max(1)),
+        f64::from(img.height().max(1)),
+    );
+    let window = focus_window(sw, sh, f64::from(size.0), f64::from(size.1), (0.5, 0.5));
+    crop_window(img, window, size.0, size.1)
 }
 
 /// An owner's picture as a cover page, cropped to `size` around its centre.
@@ -4500,7 +4502,7 @@ fn make_back_cover(
     save_cover(made, out, "back cover", fallbacks)
 }
 
-fn save_jpg(img: &RgbImage, out: &Path) -> Result<(), crate::MediaError> {
+pub(crate) fn save_jpg(img: &RgbImage, out: &Path) -> Result<(), crate::MediaError> {
     let f = std::fs::File::create(out)
         .map_err(|e| crate::MediaError::Io(format!("save {}: {e}", out.display())))?;
     image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 90)

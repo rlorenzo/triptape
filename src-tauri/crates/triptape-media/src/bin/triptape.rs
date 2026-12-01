@@ -13,7 +13,15 @@
 //! triptape pick --db trip.db --out /path/to/new-folder [--count 800] [--project ID] [--stills-only]
 //! triptape events --db trip.db --out events.json [--pages N] [--home LAT,LON] [--project ID] [--force]
 //! triptape maps --itinerary itinerary.json --out /path/to/out [--db trip.db] [--title TEXT] [--resolution 4k|1080p] [--page WxH] [--stills-only]
+//! triptape jacket --front cover.jpg --back back-cover.jpg --out /path/to/out [--title TEXT] [--board-width 11.30] [--board-height 8.77] [--spine 0.65] [--flap 3.0] [--bleed 0.125] [--ease 0.125]
+//!                 [--front-flap-text TEXT] [--back-flap-text TEXT] [--no-marks] [--typst BIN]
 //! ```
+//!
+//! `jacket` makes a print-ready dust jacket for a hardcover book from two
+//! pictures alone (no library needed), such as the `cover.jpg` and
+//! `back-cover.jpg` that `export --only book` writes: `jacket.pdf`,
+//! `jacket-preview.jpg` and `JACKET-GUIDE.txt` (sizes, fold positions, how
+//! to measure the book). Sizes are inches, measured from the bound book.
 //!
 //! Without `--home` or `--segment-cache-max`, `plan`, `export` and `cache`
 //! use the home and limit saved in the app's Settings (`TRIPTAPE_SETTINGS`
@@ -113,7 +121,7 @@ fn music_list(v: &str) -> Vec<PathBuf> {
 fn parse_args() -> (String, HashMap<String, String>) {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().unwrap_or_else(|| {
-        eprintln!("usage: triptape <scan|plan|export> [--flag value]...");
+        eprintln!("usage: triptape <scan|plan|edit|learn|export|pick|events|maps|jacket|cache> [--flag value]...");
         std::process::exit(2);
     });
     let mut flags = HashMap::new();
@@ -2444,6 +2452,52 @@ fn maps_cmd(flags: &HashMap<String, String>) {
     }
 }
 
+/// The `--name` measurement in inches, else `default`.
+fn inches(flags: &HashMap<String, String>, name: &str, default: f64) -> f64 {
+    flags.get(name).map_or(default, |v| {
+        v.trim_end_matches("in")
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| die(name, format!("want inches, e.g. {default}, not {v:?}")))
+    })
+}
+
+/// `jacket`: a print-ready dust jacket from a book's two cover pictures.
+fn jacket_cmd(flags: &HashMap<String, String>) {
+    use triptape_media::jacket::{render_jacket, JacketInput, JacketSpec};
+    let front = need(flags, "front");
+    let back = need(flags, "back");
+    let out = need(flags, "out");
+    let d = JacketSpec::default();
+    let spec = JacketSpec {
+        board_w: inches(flags, "board-width", d.board_w),
+        board_h: inches(flags, "board-height", d.board_h),
+        spine: inches(flags, "spine", d.spine),
+        flap: inches(flags, "flap", d.flap),
+        bleed: inches(flags, "bleed", d.bleed),
+        ease: inches(flags, "ease", d.ease),
+        marks: !flags.get("no-marks").is_some_and(|v| v != "false"),
+    };
+    // Measurements first: a typo should not wait on a tool lookup.
+    spec.geometry().unwrap_or_else(|e| die("jacket", e));
+    let typst_bin = tool_bin(flags, Tool::Typst);
+    let input = JacketInput {
+        front: &front,
+        back: &back,
+        title: flags.get("title").map_or("", String::as_str),
+        front_flap_text: flags.get("front-flap-text").map(String::as_str),
+        back_flap_text: flags.get("back-flap-text").map(String::as_str),
+    };
+    let report =
+        render_jacket(&spec, &input, &out, &typst_bin).unwrap_or_else(|e| die("jacket", e));
+    for n in &report.notes {
+        eprintln!("note: {n}");
+    }
+    for f in [&report.pdf, &report.preview, &report.guide] {
+        println!("jacket: {}", f.display());
+    }
+}
+
 fn main() {
     let (cmd, flags) = parse_args();
     match cmd.as_str() {
@@ -2453,12 +2507,15 @@ fn main() {
         "pick" => pick_cmd(&flags),
         "events" => events_cmd(&flags),
         "maps" => maps_cmd(&flags),
+        "jacket" => jacket_cmd(&flags),
         "learn" => learn_cmd(&flags),
         "faces" => faces_cmd(&flags),
         "cache" => cache_cmd(std::env::args().nth(2).as_deref().unwrap_or(""), &flags),
         "edit" => edit_cmd(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
-            eprintln!("unknown command {cmd}; want scan|plan|edit|learn|export|pick|maps|cache");
+            eprintln!(
+                "unknown command {cmd}; want scan|plan|edit|learn|export|pick|maps|jacket|cache"
+            );
             std::process::exit(2);
         }
     }
