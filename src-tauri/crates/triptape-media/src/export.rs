@@ -935,6 +935,8 @@ fn export_inner(
                 typst_bin: opts.typst_bin.clone(),
                 draft: opts.draft,
                 title_dates: opts.title_dates.clone(),
+                // Its closing card lists the owner's events, not places.
+                closing_heading: film_plan.as_ref().map(|_| "Our year".to_string()),
                 resolution: opts.resolution,
                 jobs: opts.jobs,
                 map_style: opts.map_style,

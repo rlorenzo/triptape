@@ -853,6 +853,9 @@ pub struct VideoOptions {
     /// The owner's own date line for the title card (`October 3rd – 30th`)
     /// in place of the one worked out from the photos.
     pub title_dates: Option<String>,
+    /// Heading of the closing card in place of "The places we went". A year
+    /// film lists the owner's events, not places, so it says "Our year".
+    pub closing_heading: Option<String>,
 }
 
 impl Default for VideoOptions {
@@ -877,6 +880,7 @@ impl Default for VideoOptions {
             hop_clips: vec![],
             draft: false,
             title_dates: None,
+            closing_heading: None,
         }
     }
 }
@@ -1635,7 +1639,12 @@ pub fn render_hero_video(
         render_card_png(
             opts,
             typst_ok,
-            &crate::titlecard::places_card_doc(&opts.trip_name, &places, date_range.as_deref()),
+            &crate::titlecard::places_card_doc(
+                opts.closing_heading.as_deref(),
+                &opts.trip_name,
+                &places,
+                date_range.as_deref(),
+            ),
             &png,
             "places card",
             &mut fallbacks,
