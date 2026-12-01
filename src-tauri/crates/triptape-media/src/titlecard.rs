@@ -140,8 +140,14 @@ pub fn lower_third_doc(top: &str, bottom: Option<&str>) -> String {
 
 /// Full-frame closing card: the places the trip went, wrapped and
 /// centered, with the trip name and date range as a footer. Gives the
-/// film an ending instead of stopping on the last photo.
-pub fn places_card_doc(trip_name: &str, places: &[String], date_range: Option<&str>) -> String {
+/// film an ending instead of stopping on the last photo. `heading`
+/// replaces "The places we went" (a year film's card lists its events).
+pub fn places_card_doc(
+    heading: Option<&str>,
+    trip_name: &str,
+    places: &[String],
+    date_range: Option<&str>,
+) -> String {
     // A name never breaks across lines ("Victoria / Peak", "Kōtoku- / in"):
     // its spaces and hyphens are non-breaking. The rows are packed in Typst
     // (greedy, by measured width) and each row joined with the separator, so
@@ -163,7 +169,7 @@ pub fn places_card_doc(trip_name: &str, places: &[String], date_range: Option<&s
         r##"#set page(width: 1920pt, height: 1080pt, fill: rgb(13, 20, 32), margin: 0pt)
 #set text(font: {fonts}, fill: white, bottom-edge: "descender")
 #place(center + horizon, stack(dir: ttb, spacing: 26pt,
-  text(size: 72pt, weight: "semibold", "The places we went"),
+  text(size: 72pt, weight: "semibold", "{heading}"),
   line(length: 340pt, stroke: 6pt + rgb("#f5b242")),
   context {{
     let items = ({list})
@@ -186,6 +192,7 @@ pub fn places_card_doc(trip_name: &str, places: &[String], date_range: Option<&s
   text(size: 34pt, fill: rgb("#8b95a8"), "{footer}"),
 ))"##,
         fonts = FONT_STACK,
+        heading = esc(heading.unwrap_or("The places we went")),
         list = list,
         footer = footer,
     )
@@ -377,8 +384,19 @@ mod tests {
     }
 
     #[test]
+    fn a_year_film_card_has_its_own_heading() {
+        let places = ["First dates".to_string(), "Fall".to_string()];
+        let year = places_card_doc(Some("Our year"), "Our 2015", &places, None);
+        assert!(year.contains(r#""Our year""#));
+        assert!(!year.contains("The places we went"));
+        let trip = places_card_doc(None, "Trip", &places, None);
+        assert!(trip.contains(r#""The places we went""#));
+    }
+
+    #[test]
     fn places_card_never_breaks_a_name() {
         let doc = places_card_doc(
+            None,
             "Trip",
             &[
                 "Victoria Peak".to_string(),
@@ -405,7 +423,13 @@ mod tests {
             .enumerate()
         {
             let png = dir.path().join(format!("places-{i}.png"));
-            render_text_png(&typst, &places_card_doc("Trip", places, None), &png, 72).unwrap();
+            render_text_png(
+                &typst,
+                &places_card_doc(None, "Trip", places, None),
+                &png,
+                72,
+            )
+            .unwrap();
             assert!(png.is_file());
         }
     }
