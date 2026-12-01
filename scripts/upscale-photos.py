@@ -26,6 +26,7 @@ import argparse
 import html
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -76,6 +77,8 @@ def _jpeg_size(data):
         if marker == 0xE1 and body[:6] == b"Exif\0\0":
             orient = _exif_orientation(body[6:]) or orient
         if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if len(body) < 5:
+                return None  # cut off at the read boundary
             h, w = struct.unpack(">HH", body[1:5])
             size = (w, h)
             break
@@ -110,6 +113,8 @@ def image_size(path):
         with open(path, "rb") as f:
             head = f.read(1 << 16)
             if head[:8] == b"\x89PNG\r\n\x1a\n":
+                if len(head) < 24:
+                    return None
                 return struct.unpack(">II", head[16:24])
             j = _jpeg_size(head)
             if j is None and head[:2] == b"\xff\xd8":
@@ -164,14 +169,12 @@ def book_files(book_path):
     return [n for n in map(_photo_name, refs) if n]
 
 
-def has_selection(args):
-    return bool(args.book or args.cover or args.files or args.list)
-
-
-def select_files(args):
-    """Ordered, de-duplicated names selected by --book/--cover/--files/--list;
-    every image in the folder when none is given."""
-    if not has_selection(args):
+def select_files(args, default=None):
+    """Ordered, de-duplicated names selected by --book/--cover/--files/--list.
+    With none of these: `default` if given, else every image in the folder."""
+    if not (args.book or args.cover or args.files or args.list):
+        if default is not None:
+            return default
         return sorted(n for n in os.listdir(args.folder) if _is_image(n))
     names = []
     if args.book:
@@ -244,12 +247,16 @@ WEB_VF = (f"scale={WEB_LONG}:{WEB_LONG}:force_original_aspect_ratio=decrease:"
 
 def encode(src, vf, dst, web):
     """One decode of src: dst at print quality through vf, web for the page."""
-    ffmpeg("-i", src, "-vf", vf, "-q:v", "2", dst,
-           "-vf", WEB_VF, "-q:v", "3", web)
+    # The web copy is split off after vf so the page shows what gets printed.
+    fc = f"[0:v]{vf},split=2[hi][lo];[lo]{WEB_VF}[web]"
+    ffmpeg("-i", src, "-filter_complex", fc,
+           "-map", "[hi]", "-q:v", "2", dst,
+           "-map", "[web]", "-q:v", "3", web)
 
 
 def model_dir(model):
-    return model.replace("/", "_")
+    """A model name made safe as a path segment and a relative URL."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", model).strip(".") or "model"
 
 
 def upscale_one(args, orig_png, long, model, dst_jpg, web_jpg):
@@ -263,16 +270,17 @@ def upscale_one(args, orig_png, long, model, dst_jpg, web_jpg):
         encode(orig_png, vf, dst_jpg, web_jpg)
         return
     tmp_png = os.path.splitext(dst_jpg)[0] + ".png"
-    r = subprocess.run(
-        [args.upscayl_bin, "-i", orig_png, "-o", tmp_png, "-m",
-         args.upscayl_models, "-n", model, "-s", "4", "-f", "png"],
-        capture_output=True, text=True)
-    if r.returncode or not os.path.exists(tmp_png):
-        raise Fail(f"upscayl failed on {orig_png}: {r.stderr.strip()[:300]}")
-    cap = args.max_long / (4 * long)
-    vf = f"scale=iw*{cap:.6f}:-2:flags=lanczos" if cap < 1 else "null"
-    encode(tmp_png, vf, dst_jpg, web_jpg)
-    os.remove(tmp_png)
+    try:
+        sh([args.upscayl_bin, "-i", orig_png, "-o", tmp_png, "-m",
+            args.upscayl_models, "-n", model, "-s", "4", "-f", "png"])
+        if not os.path.exists(tmp_png):
+            raise Fail(f"upscayl wrote no output for {orig_png}")
+        cap = args.max_long / (4 * long)
+        vf = f"scale=iw*{cap:.6f}:-2:flags=lanczos" if cap < 1 else "null"
+        encode(tmp_png, vf, dst_jpg, web_jpg)
+    finally:
+        if os.path.exists(tmp_png):
+            os.remove(tmp_png)
 
 
 def cmd_run(args):
@@ -291,8 +299,9 @@ def cmd_run(args):
                        "(pass --upscayl-models or set UPSCAYL_MODELS).")
     need("ffmpeg", "Install ffmpeg.")
     folder, work = os.path.abspath(args.folder), os.path.abspath(args.work)
-    if os.path.realpath(work).startswith(os.path.realpath(folder) + os.sep):
-        raise Fail("--work must not be inside the photos folder.")
+    rf, rw = os.path.realpath(folder), os.path.realpath(work)
+    if os.path.commonpath([rf, rw]) == rf:
+        raise Fail("--work must not be the photos folder or inside it.")
     names = select_files(args)
     rows, problems = measure(folder, names, args.threshold)
     for p in problems:
@@ -307,8 +316,9 @@ def cmd_run(args):
     if os.path.exists(meta_path):
         with open(meta_path, encoding="utf-8") as f:
             old = {i["file"]: i for i in json.load(f).get("items", [])}
-    for d in ("orig", "site/img"):
-        os.makedirs(os.path.join(work, d), exist_ok=True)
+    site = os.path.join(work, "site")
+    os.makedirs(os.path.join(work, "orig"), exist_ok=True)
+    os.makedirs(os.path.join(site, "img"), exist_ok=True)
     # Re-running into the same work dir adds to it: a photo keeps its key.
     used = {i["key"] for i in old.values()}
     items = []
@@ -325,20 +335,20 @@ def cmd_run(args):
         # Both outputs have the rotation baked in.
         ffmpeg("-i", src, "-frames:v", "1", orig, "-frames:v", "1",
                "-vf", WEB_VF, "-q:v", "3",
-               os.path.join(work, "site", "img", f"{key}-orig.jpg"))
+               os.path.join(site, "img", f"{key}-orig.jpg"))
         ow, oh = image_size(orig)
         results = {}
         for m in models:
-            md = os.path.join(work, "up", model_dir(m))
-            os.makedirs(md, exist_ok=True)
-            dst = os.path.join(md, key + ".jpg")
-            web = os.path.join(work, "site", "img", f"{key}-{model_dir(m)}.jpg")
+            # Stored relative: path to the work dir, web to the site.
+            path = f"up/{model_dir(m)}/{key}.jpg"
+            web = f"img/{key}-{model_dir(m)}.jpg"
+            dst = os.path.join(work, path)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
             print(f"{r['file']} ({ow}x{oh}) -> {m}", flush=True)
-            upscale_one(args, orig, max(ow, oh), m, dst, web)
+            upscale_one(args, orig, max(ow, oh), m, dst,
+                        os.path.join(site, web))
             s = image_size(dst)
-            results[m] = {"path": os.path.relpath(dst, work),
-                          "web": os.path.relpath(web, os.path.join(work, "site")),
-                          "w": s[0], "h": s[1]}
+            results[m] = {"path": path, "web": web, "w": s[0], "h": s[1]}
         prior = (prior_item or {}).get("results", {})
         items.append({"key": key, "file": r["file"], "w": ow, "h": oh,
                       "results": {**prior, **results}})
@@ -419,7 +429,7 @@ ITEMS.forEach(it=>{
     bar.querySelectorAll("[data-m]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.m===m));save()};
   if(ms.length>1)ms.forEach(m=>{const b=document.createElement("button");b.dataset.m=m;b.textContent=m;b.onclick=()=>setModel(m);bar.append(b)});
   [1,2,4].forEach(z=>{const b=document.createElement("button");b.dataset.z=z;b.textContent=z===1?"Fit":z+"\\u00d7 zoom";b.setAttribute("aria-pressed",z===1);
-    b.onclick=()=>{cmp.style.setProperty("--z",z);cmp.querySelectorAll("img").forEach(i=>i.style.setProperty("--z",z));bar.querySelectorAll("[data-z]").forEach(x=>x.setAttribute("aria-pressed",x===b))};bar.append(b)});
+    b.onclick=()=>{cmp.style.setProperty("--z",z);bar.querySelectorAll("[data-z]").forEach(x=>x.setAttribute("aria-pressed",x===b))};bar.append(b)});
   link=document.createElement("a");link.target="_blank";bar.append(link);
   const lb=document.createElement("label");lb.className="ok";lb.innerHTML='<input type="checkbox"> Approve';
   const cb=lb.querySelector("input");cb.checked=!!s.ok;cb.onchange=()=>{s.ok=cb.checked;save()};bar.append(lb);
@@ -430,7 +440,7 @@ ITEMS.forEach(it=>{
   h.addEventListener("keydown",e=>{const p=parseFloat(getComputedStyle(cmp).getPropertyValue("--pos"))||50;
     if(e.key==="ArrowLeft")setPos(p-3);if(e.key==="ArrowRight")setPos(p+3)});
   cmp.addEventListener("pointermove",e=>{if(e.pointerType==="touch")return;const r=cmp.getBoundingClientRect();
-    cmp.querySelectorAll("img").forEach(i=>{i.style.setProperty("--ox",(e.clientX-r.left)/r.width*100+"%");i.style.setProperty("--oy",(e.clientY-r.top)/r.height*100+"%")})});
+    cmp.style.setProperty("--ox",(e.clientX-r.left)/r.width*100+"%");cmp.style.setProperty("--oy",(e.clientY-r.top)/r.height*100+"%")});
   setPos(50);setModel(s.model);root.append(c);
 });
 document.getElementById("copy").onclick=()=>{
@@ -481,7 +491,7 @@ def cmd_apply(args):
             wanted = [(a["file"], a.get("model") or args.model)
                       for a in json.load(f)]
     else:
-        names = select_files(args) if has_selection(args) else list(by_file)
+        names = select_files(args, default=list(by_file))
         wanted = [(n, args.model) for n in names if n in by_file]
     if not wanted:
         raise Fail("Nothing to apply: no approved or selected photo is in "
@@ -500,6 +510,8 @@ def cmd_apply(args):
         if not res:
             print(f"skip (no {model} result): {n}", file=sys.stderr)
             continue
+        if os.path.basename(n) != n or n in ("", ".", ".."):
+            raise Fail(f"unsafe file name in meta.json: {n!r}")
         dst, saved = os.path.join(folder, n), os.path.join(bak, n)
         if not n.lower().endswith(JPEG_EXT):
             print(f"skip (not a JPEG, results are JPEG): {n}", file=sys.stderr)
@@ -510,21 +522,32 @@ def cmd_apply(args):
         if not os.path.isfile(dst):
             print(f"skip (missing in folder): {n}", file=sys.stderr)
             continue
-        src = os.path.join(work, res["path"])
+        src = os.path.realpath(os.path.join(work, res["path"]))
+        work_real = os.path.realpath(work)
+        if os.path.commonpath([work_real, src]) != work_real:
+            raise Fail(f"unsafe result path in meta.json: {res['path']!r}")
         if args.dry_run:
             print(f"would install {n} ({model}) {it['w']}x{it['h']} -> "
                   f"{res['w']}x{res['h']}")
             continue
-        shutil.copy2(dst, saved)
         new = dst + ".new.jpg"
+        backed_up = False
         try:
             shutil.copy(src, new)
             # Pixels are upright now: copy dates, GPS and camera from the
-            # previous copy and force Orientation to 1.
+            # current copy and force Orientation to 1.
             sh(["exiftool", "-q", "-q", "-overwrite_original", "-TagsFromFile",
-                saved, "-AllDates", "-gps:all", "-Make", "-Model",
+                dst, "-AllDates", "-gps:all", "-Make", "-Model",
                 "-Orientation#=1", new])
+            # Back up last: a backup marks the photo installed, so a failure
+            # before the swap must not leave one behind.
+            shutil.copy2(dst, saved)
+            backed_up = True
             os.replace(new, dst)
+        except BaseException:
+            if backed_up and os.path.exists(saved):
+                os.remove(saved)
+            raise
         finally:
             if os.path.exists(new):
                 os.remove(new)
