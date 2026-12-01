@@ -9,29 +9,32 @@
 //! prints on the jacket itself.
 
 use crate::render_book::{
-    page_crop, save_jpg, text_width_em, BOOK_SANS, BOOK_SERIF, PAGE_BG, PX_PER_IN,
+    centre_crop, in_px, open_oriented, save_jpg, text_width_em, BOOK_SANS, BOOK_SERIF, PAGE_BG,
 };
 use crate::titlecard::esc;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// How far each panel's picture runs past its folds (in).
-pub const ART_PAST_FOLD_IN: f64 = 0.125;
+const ART_PAST_FOLD_IN: f64 = 0.125;
 
 /// Text keeps at least this far from every fold and trim edge (in).
-pub const TEXT_CLEAR_IN: f64 = 0.25;
+const TEXT_CLEAR_IN: f64 = 0.25;
 
 /// Room around the bleed for crop marks and fold ticks (in).
-pub const SLUG_IN: f64 = 0.5;
+const SLUG_IN: f64 = 0.5;
 
 /// Smallest spine type (pt) that still reads; a thinner spine stays plain.
-pub const SPINE_MIN_PT: f64 = 7.0;
+const SPINE_MIN_PT: f64 = 7.0;
+
+/// Letter spacing of the spine title (em).
+const SPINE_TRACKING_EM: f64 = 0.06;
 
 /// Largest spine type (pt): bigger looks shouty on a thick book.
 const SPINE_MAX_PT: f64 = 24.0;
 
 /// Flap blurbs longer than this would not fit a flap at a readable size.
-pub const FLAP_TEXT_MAX_CHARS: usize = 600;
+const FLAP_TEXT_MAX_CHARS: usize = 600;
 
 /// Flap blurb type size (pt).
 const FLAP_PT: f64 = 11.0;
@@ -104,36 +107,41 @@ fn in_range(name: &str, v: f64, lo: f64, hi: f64, hint: &str) -> Result<(), Stri
 impl JacketSpec {
     /// The layout for these measurements, or what is wrong with them.
     pub fn geometry(&self) -> Result<JacketGeometry, String> {
-        in_range(
-            "board-width",
-            self.board_w,
-            3.0,
-            24.0,
-            "one cover board, spine hinge to fore edge",
-        )?;
-        in_range(
-            "board-height",
-            self.board_h,
-            3.0,
-            24.0,
-            "the cover board, top to bottom",
-        )?;
-        in_range(
-            "spine",
-            self.spine,
-            0.05,
-            4.0,
-            "cover to cover across the spine, measured with calipers",
-        )?;
-        in_range("flap", self.flap, 1.0, 6.0, "each flap's width")?;
-        in_range("bleed", self.bleed, 0.0, 0.5, "0.125 is usual")?;
-        in_range(
-            "ease",
-            self.ease,
-            0.0,
-            0.5,
-            "extra per panel to round the fore edge",
-        )?;
+        let limits = [
+            (
+                "board-width",
+                self.board_w,
+                3.0,
+                24.0,
+                "one cover board, spine hinge to fore edge",
+            ),
+            (
+                "board-height",
+                self.board_h,
+                3.0,
+                24.0,
+                "the cover board, top to bottom",
+            ),
+            (
+                "spine",
+                self.spine,
+                0.05,
+                4.0,
+                "cover to cover across the spine, measured with calipers",
+            ),
+            ("flap", self.flap, 1.0, 6.0, "each flap's width"),
+            ("bleed", self.bleed, 0.0, 0.5, "0.125 is usual"),
+            (
+                "ease",
+                self.ease,
+                0.0,
+                0.5,
+                "extra per panel to round the fore edge",
+            ),
+        ];
+        for (name, v, lo, hi, hint) in limits {
+            in_range(name, v, lo, hi, hint)?;
+        }
         let panel_w = self.board_w + self.ease;
         if self.flap > panel_w / 2.0 {
             return Err(format!(
@@ -165,6 +173,23 @@ impl JacketGeometry {
         (self.trim_w + m, self.trim_h + m)
     }
 
+    /// How far each panel's picture runs past the spine fold (in): at most
+    /// half the spine, so on a thin spine the two pictures meet in the
+    /// middle instead of overlapping or crossing onto the other panel.
+    fn spine_art_past_fold(&self) -> f64 {
+        (self.spec.spine / 2.0).min(ART_PAST_FOLD_IN)
+    }
+
+    /// Each panel picture's box: the panel plus [`ART_PAST_FOLD_IN`] past
+    /// its flap fold and [`Self::spine_art_past_fold`] past its spine fold,
+    /// and the trim height plus bleed.
+    fn art_in(&self) -> (f64, f64) {
+        (
+            self.panel_w + ART_PAST_FOLD_IN + self.spine_art_past_fold(),
+            self.trim_h + 2.0 * self.spec.bleed,
+        )
+    }
+
     /// Where the trim's top-left corner sits on the page.
     fn origin(&self) -> (f64, f64) {
         let o = self.spec.bleed + self.slug;
@@ -174,8 +199,9 @@ impl JacketGeometry {
     /// The spine title's type size (pt), or `None` when `title` would not
     /// read on this spine: it must sit [`ART_PAST_FOLD_IN`] clear of the
     /// art on each side and [`TEXT_CLEAR_IN`] clear of the top and bottom.
-    pub fn spine_text_pt(&self, title: &str) -> Option<f64> {
-        if title.trim().is_empty() {
+    fn spine_text_pt(&self, title: &str) -> Option<f64> {
+        let title = spine_title(title);
+        if title.is_empty() {
             return None;
         }
         // Across the spine: the band of plain colour between the two
@@ -184,9 +210,33 @@ impl JacketGeometry {
         let by_width = across * 72.0;
         // Along the spine: the title's length at that size.
         let along = (self.trim_h - 2.0 * TEXT_CLEAR_IN) * 72.0;
-        let em = text_width_em(title).max(0.1);
+        // The title's own width plus the tracking between its letters.
+        let tracking = SPINE_TRACKING_EM * title.chars().count().saturating_sub(1) as f64;
+        let em = (text_width_em(&title) + tracking).max(0.1);
         let pt = by_width.min(along / em).min(SPINE_MAX_PT);
         (pt >= SPINE_MIN_PT).then_some(pt)
+    }
+}
+
+impl JacketGeometry {
+    /// Whether a flap blurb `text` looks like it fits its flap's text box:
+    /// a rough line count at [`FLAP_PT`] (a tenth more for ragged wrapping)
+    /// against the box height, one line every 1.3 em.
+    fn flap_text_fits(&self, text: &str) -> bool {
+        let box_w = (self.spec.flap - 2.0 * TEXT_CLEAR_IN) * 72.0;
+        let box_h = (self.trim_h - 2.0 * TEXT_CLEAR_IN) * 72.0;
+        if box_w <= 0.0 {
+            return false;
+        }
+        let lines: f64 = text
+            .lines()
+            .map(|para| {
+                (text_width_em(para) * FLAP_PT * 1.1 / box_w)
+                    .ceil()
+                    .max(1.0)
+            })
+            .sum();
+        lines * 1.3 * FLAP_PT <= box_h
     }
 }
 
@@ -209,20 +259,28 @@ pub struct JacketReport {
     pub notes: Vec<String>,
 }
 
-/// Check a flap blurb fits a flap.
-fn check_flap_text(name: &str, t: Option<&str>) -> Result<(), String> {
-    match t {
-        Some(t) if t.chars().count() > FLAP_TEXT_MAX_CHARS => Err(format!(
-            "--{name} is {} characters; keep it under {FLAP_TEXT_MAX_CHARS} so it fits the flap",
-            t.chars().count()
-        )),
-        _ => Ok(()),
+impl JacketInput<'_> {
+    /// Check each flap blurb fits its flap.
+    fn check_flap_text(&self) -> Result<(), String> {
+        let blurbs = [
+            ("back-flap-text", self.back_flap_text),
+            ("front-flap-text", self.front_flap_text),
+        ];
+        for (name, t) in blurbs {
+            let n = t.map_or(0, |t| t.chars().count());
+            if n > FLAP_TEXT_MAX_CHARS {
+                return Err(format!(
+                    "--{name} is {n} characters; keep it under {FLAP_TEXT_MAX_CHARS} so it fits the flap"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
-/// `inches` in print pixels at [`PX_PER_IN`].
-fn px(inches: f64) -> u32 {
-    (inches * PX_PER_IN).round().max(1.0) as u32
+/// The spine title on one line: a spine has room for only one.
+fn spine_title(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A Typst string literal showing `t` as plain text (no markup).
@@ -253,13 +311,9 @@ fn marks_typ(g: &JacketGeometry) -> String {
     let gap = 0.0625;
     let len = (g.slug - gap - 0.06).max(0.1);
     let mut t = String::new();
-    let xs = [ox, ox + g.trim_w];
-    let ys = [oy, oy + g.trim_h];
-    for (i, &x) in xs.iter().enumerate() {
-        for (j, &y) in ys.iter().enumerate() {
-            // Outward directions from this corner.
-            let sx = if i == 0 { -1.0 } else { 1.0 };
-            let sy = if j == 0 { -1.0 } else { 1.0 };
+    // Each corner with its outward directions.
+    for (x, sx) in [(ox, -1.0), (ox + g.trim_w, 1.0)] {
+        for (y, sy) in [(oy, -1.0), (oy + g.trim_h, 1.0)] {
             // Vertical mark above/below the corner, horizontal one beside it.
             let y0 = y + sy * (b + gap);
             t.push_str(&line_typ(x, y0, x, y0 + sy * len, false));
@@ -308,12 +362,15 @@ fn jacket_typ(g: &JacketGeometry, input: &JacketInput, back_art: &str, front_art
         &bg,
     ));
     // Panels, each running past its folds.
-    let art_h = g.trim_h + 2.0 * b;
-    let art_w = g.panel_w + 2.0 * ART_PAST_FOLD_IN;
-    for (x, file) in [(g.folds[0], back_art), (g.folds[2], front_art)] {
+    let (art_w, art_h) = g.art_in();
+    let panels = [
+        (g.folds[0] - ART_PAST_FOLD_IN, back_art),
+        (g.folds[2] - g.spine_art_past_fold(), front_art),
+    ];
+    for (x, file) in panels {
         t.push_str(&format!(
             "#place(top + left, dx: {:.4}in, dy: {:.4}in, image(\"{}\", width: {art_w:.4}in, height: {art_h:.4}in, fit: \"cover\"))\n",
-            ox + x - ART_PAST_FOLD_IN,
+            ox + x,
             oy - b,
             esc(file)
         ));
@@ -321,11 +378,11 @@ fn jacket_typ(g: &JacketGeometry, input: &JacketInput, back_art: &str, front_art
     // Spine title, reading top to bottom.
     if let Some(pt) = g.spine_text_pt(input.title) {
         t.push_str(&format!(
-            "#place(top + left, dx: {:.4}in, dy: {oy:.4}in, box(width: {:.4}in, height: {:.4}in, align(center + horizon, rotate(90deg, reflow: true, text(size: {pt:.2}pt, weight: \"semibold\", tracking: 0.06em, top-edge: \"cap-height\", bottom-edge: \"baseline\")[{}]))))\n",
+            "#place(top + left, dx: {:.4}in, dy: {oy:.4}in, box(width: {:.4}in, height: {:.4}in, align(center + horizon, rotate(90deg, reflow: true, text(size: {pt:.2}pt, weight: \"semibold\", tracking: {SPINE_TRACKING_EM}em, top-edge: \"cap-height\", bottom-edge: \"baseline\")[{}]))))\n",
             ox + g.folds[1],
             g.spec.spine,
             g.trim_h,
-            typ_str(input.title.trim())
+            typ_str(&spine_title(input.title))
         ));
     }
     // Flap blurbs, clear of the trim and the fold.
@@ -359,6 +416,7 @@ fn typst_compile(typst_bin: &str, typ: &Path, out: &Path, extra: &[&str]) -> Res
             .arg("compile")
             .args(extra)
             .args(crate::fonts::typst_args())
+            .arg("--")
             .arg(typ)
             .arg(out),
     )
@@ -381,8 +439,7 @@ pub fn render_jacket(
     typst_bin: &str,
 ) -> Result<JacketReport, String> {
     let g = spec.geometry()?;
-    check_flap_text("back-flap-text", input.back_flap_text)?;
-    check_flap_text("front-flap-text", input.front_flap_text)?;
+    input.check_flap_text()?;
     for (what, p) in [("--front", input.front), ("--back", input.back)] {
         if !p.is_file() {
             return Err(format!("{what} {}: no such image", p.display()));
@@ -396,23 +453,21 @@ pub fn render_jacket(
     let mut notes = Vec::new();
 
     // Each panel's picture, cover-fitted at 300 dpi to the box it fills.
-    let art = (
-        px(g.panel_w + 2.0 * ART_PAST_FOLD_IN),
-        px(g.trim_h + 2.0 * spec.bleed),
-    );
+    let (art_w, art_h) = g.art_in();
     for (src, name) in [(input.back, "back.jpg"), (input.front, "front.jpg")] {
-        let img = page_crop(src, art).map_err(|e| e.to_string())?;
-        if let Ok((w, h)) = image::image_dimensions(src) {
-            let dpi = (f64::from(w) / (art.0 as f64 / PX_PER_IN))
-                .min(f64::from(h) / (art.1 as f64 / PX_PER_IN));
-            if dpi < 250.0 {
-                notes.push(format!(
-                    "{} is {w}x{h} px: about {dpi:.0} dpi on its panel, soft in print",
-                    src.display()
-                ));
-            }
+        let img = open_oriented(src)
+            .map_err(|e| format!("{}: {e}", src.display()))?
+            .to_rgb8();
+        let (w, h) = img.dimensions();
+        let dpi = (f64::from(w) / art_w).min(f64::from(h) / art_h);
+        if dpi < 250.0 {
+            notes.push(format!(
+                "{} is {w}x{h} px: about {dpi:.0} dpi on its panel, soft in print",
+                src.display()
+            ));
         }
-        save_jpg(&img, &work.path().join(name)).map_err(|e| e.to_string())?;
+        let art = centre_crop(&img, (in_px(art_w), in_px(art_h)));
+        save_jpg(&art, &work.path().join(name)).map_err(|e| e.to_string())?;
     }
     if !input.title.trim().is_empty() && g.spine_text_pt(input.title).is_none() {
         notes.push(format!(
@@ -421,18 +476,35 @@ pub fn render_jacket(
         ));
     }
 
+    let blurbs = [
+        ("back", input.back_flap_text),
+        ("front", input.front_flap_text),
+    ];
+    for (side, text) in blurbs {
+        let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if !g.flap_text_fits(text) {
+            notes.push(format!(
+                "the {side} flap text may run past the flap's top and bottom: shorten it or widen --flap"
+            ));
+        }
+    }
+
     let typ = work.path().join("jacket.typ");
     std::fs::write(&typ, jacket_typ(&g, input, "back.jpg", "front.jpg"))
         .map_err(|e| format!("{}: {e}", typ.display()))?;
     let pdf = out_dir.join("jacket.pdf");
-    typst_compile(typst_bin, &typ, &pdf, &[])?;
     let png = work.path().join("preview.png");
-    typst_compile(
-        typst_bin,
-        &typ,
-        &png,
-        &["--format", "png", "--ppi", &PREVIEW_PPI.to_string()],
-    )?;
+    let ppi = PREVIEW_PPI.to_string();
+    // The print file and the preview are independent: compile both at once.
+    std::thread::scope(|sc| {
+        let print = sc.spawn(|| typst_compile(typst_bin, &typ, &pdf, &[]));
+        typst_compile(typst_bin, &typ, &png, &["--format", "png", "--ppi", &ppi])?;
+        print
+            .join()
+            .map_err(|_| "typst compile panicked".to_string())?
+    })?;
     let preview = out_dir.join("jacket-preview.jpg");
     let img = image::open(&png)
         .map_err(|e| format!("{}: {e}", png.display()))?
@@ -450,7 +522,7 @@ pub fn render_jacket(
 }
 
 /// The printing and folding guide written beside the jacket.
-pub fn guide_text(g: &JacketGeometry, input: &JacketInput, notes: &[String]) -> String {
+fn guide_text(g: &JacketGeometry, input: &JacketInput, notes: &[String]) -> String {
     let s = &g.spec;
     let (pw, ph) = g.page_in();
     let spine_title = match g.spine_text_pt(input.title) {
@@ -680,6 +752,70 @@ mod tests {
     }
 
     #[test]
+    fn spine_title_counts_tracking_and_stays_on_one_line() {
+        let g = JacketSpec {
+            spine: 0.65,
+            ..JacketSpec::default()
+        }
+        .geometry()
+        .unwrap();
+        let long = "A very long title that runs on and on and on along the whole of the spine";
+        let pt = g.spine_text_pt(long).unwrap();
+        let n = long.chars().count() as f64;
+        let em = text_width_em(long) + SPINE_TRACKING_EM * (n - 1.0);
+        assert!(pt * em / 72.0 <= g.trim_h - 2.0 * TEXT_CLEAR_IN + 1e-9);
+        // A line break in the title is sized and printed as a space.
+        assert_eq!(
+            g.spine_text_pt("Japan\n2024"),
+            g.spine_text_pt("Japan 2024")
+        );
+        let input = JacketInput {
+            front: Path::new("f"),
+            back: Path::new("b"),
+            title: "Japan\n2024",
+            front_flap_text: None,
+            back_flap_text: None,
+        };
+        let typ = jacket_typ(&g, &input, "b.jpg", "f.jpg");
+        assert!(typ.contains("#\"Japan 2024\""), "{typ}");
+    }
+
+    #[test]
+    fn a_thin_spine_keeps_each_picture_on_its_side() {
+        let g = JacketSpec {
+            spine: 0.05,
+            ..JacketSpec::default()
+        }
+        .geometry()
+        .unwrap();
+        let (art_w, _) = g.art_in();
+        let back_end = g.folds[0] - ART_PAST_FOLD_IN + art_w;
+        let front_start = g.folds[2] - g.spine_art_past_fold();
+        // The two pictures meet mid-spine; neither crosses the other's fold.
+        assert!(back_end <= g.folds[2] + 1e-9);
+        assert!(front_start >= g.folds[1] - 1e-9);
+        assert!((back_end - front_start).abs() < 1e-9);
+        // A thick spine keeps the full run past the fold.
+        let thick = JacketSpec::default().geometry().unwrap();
+        assert_eq!(thick.spine_art_past_fold(), ART_PAST_FOLD_IN);
+    }
+
+    #[test]
+    fn a_long_blurb_on_a_narrow_flap_is_flagged() {
+        let narrow = JacketSpec {
+            board_h: 3.0,
+            flap: 1.0,
+            ..JacketSpec::default()
+        }
+        .geometry()
+        .unwrap();
+        let blurb = "word ".repeat(100);
+        assert!(!narrow.flap_text_fits(&blurb));
+        let roomy = JacketSpec::default().geometry().unwrap();
+        assert!(roomy.flap_text_fits("A short note about the trip."));
+    }
+
+    #[test]
     fn flap_text_stays_clear_of_folds_and_trim() {
         let g = JacketSpec::default().geometry().unwrap();
         let input = JacketInput {
@@ -697,7 +833,15 @@ mod tests {
         assert!(typ.contains(&format!("dx: {:.4}in", ox + g.folds[3] + TEXT_CLEAR_IN)));
         assert!(typ.contains("block(width: 2.5000in"));
         assert!(typ.contains(r#"#"Front \"words\" #not [markup]""#));
-        assert!(check_flap_text("x", Some(&"a".repeat(FLAP_TEXT_MAX_CHARS + 1))).is_err());
+        assert!(input.check_flap_text().is_ok());
+        let long = "a".repeat(FLAP_TEXT_MAX_CHARS + 1);
+        let e = JacketInput {
+            back_flap_text: Some(&long),
+            ..input
+        }
+        .check_flap_text()
+        .unwrap_err();
+        assert!(e.contains("--back-flap-text"), "{e}");
     }
 
     /// The `/MediaBox` of a PDF's first page, in points.

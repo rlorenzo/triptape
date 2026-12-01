@@ -2963,7 +2963,7 @@ fn caption_of(p: &BookPhoto) -> Vec<String> {
 /// The image at `path`, upright. The image crate ignores EXIF orientation
 /// (the FFmpeg/sips decode path orients its output), so portrait JPEGs
 /// would print sideways without this.
-fn open_oriented(path: &Path) -> image::ImageResult<image::DynamicImage> {
+pub(crate) fn open_oriented(path: &Path) -> image::ImageResult<image::DynamicImage> {
     let img = image::open(path)?;
     Ok(
         match triptape_core::metadata::read_image_exif(path).orientation {
@@ -3069,10 +3069,10 @@ fn decode_via_ffmpeg(ffmpeg_bin: &str, path: &std::path::Path) -> Option<RgbImag
 pub(crate) const PAGE_BG: Rgb<u8> = Rgb([18, 20, 26]);
 
 /// Print resolution of every page and cover.
-pub(crate) const PX_PER_IN: f64 = 300.0;
+const PX_PER_IN: f64 = 300.0;
 
 /// `inches` in print pixels.
-fn in_px(inches: f64) -> u32 {
+pub(crate) fn in_px(inches: f64) -> u32 {
     (inches * PX_PER_IN).round() as u32
 }
 
@@ -4265,18 +4265,20 @@ fn draw_cover_collage(
 
 /// An owner's picture cropped to the page (`size`) around its centre: the
 /// owner's cover or map is made for it.
-pub(crate) fn page_crop(src: &Path, size: (u32, u32)) -> Result<RgbImage, crate::MediaError> {
+fn page_crop(src: &Path, size: (u32, u32)) -> Result<RgbImage, crate::MediaError> {
     open_oriented(src)
-        .map(|img| {
-            let img = img.to_rgb8();
-            let (sw, sh) = (
-                f64::from(img.width().max(1)),
-                f64::from(img.height().max(1)),
-            );
-            let window = focus_window(sw, sh, f64::from(size.0), f64::from(size.1), (0.5, 0.5));
-            crop_window(&img, window, size.0, size.1)
-        })
+        .map(|img| centre_crop(&img.to_rgb8(), size))
         .map_err(|e| crate::MediaError::Io(format!("{}: {e}", src.display())))
+}
+
+/// `img` cover-fitted to `size` around its centre.
+pub(crate) fn centre_crop(img: &RgbImage, size: (u32, u32)) -> RgbImage {
+    let (sw, sh) = (
+        f64::from(img.width().max(1)),
+        f64::from(img.height().max(1)),
+    );
+    let window = focus_window(sw, sh, f64::from(size.0), f64::from(size.1), (0.5, 0.5));
+    crop_window(img, window, size.0, size.1)
 }
 
 /// An owner's picture as a cover page, cropped to `size` around its centre.
