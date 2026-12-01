@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Tests for upscale-photos.py: python3 scripts/test_upscale_photos.py
-check, the page generator and apply's dry run need no Upscayl."""
+check, the page generator and apply's dry run need no Upscayl; the
+photos-replace tests fake the Swift helper and never touch Photos."""
+import csv
 import importlib.util
 import json
 import os
 import shutil
+import sqlite3
+import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location(
@@ -86,8 +91,10 @@ class CheckTests(unittest.TestCase):
                          ("small.jpg", "up/lanczos/p000.jpg",
                           "img/p000-lanczos.jpg"))
         self.assertEqual(max(res["w"], res["h"]), up.LANCZOS_LONG)
-        self.assertTrue(os.path.isfile(os.path.join(work, res["path"])))
-        self.assertTrue(os.path.isfile(os.path.join(work, "site", res["web"])))
+        self.assertTrue(os.path.isfile(
+            os.path.join(work, "up", "lanczos", "p000.jpg")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(work, "site", "img", "p000-lanczos.jpg")))
         self.assertEqual(up.main(argv), 0)
         with open(os.path.join(work, "meta.json")) as f:
             self.assertEqual(json.load(f)["items"][0]["key"], "p000")
@@ -122,6 +129,204 @@ class PageTests(unittest.TestCase):
             page = f.read()
         self.assertIn("p000", page)
         self.assertNotIn("x</script>", page)
+
+
+def fake_jpeg(path, w, h, orientation=None):
+    """Smallest JPEG header image_size() reads: SOI, optional EXIF, SOF0."""
+    data = b"\xff\xd8"
+    if orientation is not None:
+        ifd = (b"MM\x00\x2a\x00\x00\x00\x08\x00\x01"
+               + struct.pack(">HHIHH", 0x0112, 3, 1, orientation, 0)
+               + b"\x00\x00\x00\x00")
+        body = b"Exif\x00\x00" + ifd
+        data += b"\xff\xe1" + struct.pack(">H", len(body) + 2) + body
+    sof = struct.pack(">BHHB", 8, h, w, 3) + b"\x01\x11\x00" * 3
+    data += b"\xff\xc0" + struct.pack(">H", len(sof) + 2) + sof + b"\xff\xd9"
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+U1 = "11111111-2222-3333-4444-555555555555"
+U2 = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+
+
+def make_export_db(path, rows):
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE export_data (id INTEGER PRIMARY KEY, "
+                "filepath_normalized TEXT, filepath TEXT, uuid TEXT)")
+    con.executemany("INSERT INTO export_data (filepath_normalized, filepath, "
+                    "uuid) VALUES (?, ?, ?)",
+                    [(fp.lower(), fp, u) for fp, u in rows])
+    con.commit()
+    con.close()
+
+
+class FakeHelper:
+    """Stands in for run_helper: answers `check` from self.assets and
+    `apply` by marking every line replaced (or self.apply_status[uuid])."""
+
+    def __init__(self, assets):
+        self.assets, self.calls, self.apply_status = assets, [], {}
+
+    def __call__(self, mode, tsv, bindir, allow_edited=False):
+        self.calls.append(mode)
+        with open(tsv, encoding="utf-8") as f:
+            uuids = [line.split("\t")[0] for line in f if line.strip()]
+        if mode == "check":
+            return 0, [dict(self.assets[u], uuid=u) for u in uuids]
+        recs = [{"uuid": u, "status": self.apply_status.get(u, "replaced")}
+                for u in uuids]
+        return 0, recs + [{"changes": True, "error": ""}]
+
+
+def asset(edited=False, live=False):
+    return {"found": True, "width": 800, "height": 600, "edited": edited,
+            "image": True, "live": live, "filename": "IMG_0001.JPG",
+            "taken": "2015-06-01T10:00:00Z", "jpeg_readable": True}
+
+
+class PhotosReplaceTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        self.folder = os.path.join(root, "photos")
+        self.work = os.path.join(root, "work")
+        self.archive = os.path.join(root, "archive")
+        os.makedirs(self.folder)
+        os.makedirs(os.path.join(self.work, "up", "m"))
+        items = []
+        for i, name in enumerate(["a.jpg", "b.jpg"]):
+            fake_jpeg(os.path.join(self.folder, name), 800, 600)
+            fake_jpeg(os.path.join(self.work, "up", "m", f"p00{i}.jpg"),
+                      3200, 2400)
+            items.append({"key": f"p00{i}", "file": name, "w": 800, "h": 600,
+                          "results": {"m": {"path": f"up/m/p00{i}.jpg",
+                                            "w": 3200, "h": 2400}}})
+        with open(os.path.join(self.work, "meta.json"), "w") as f:
+            json.dump({"models": ["m"], "items": items}, f)
+        make_export_db(os.path.join(self.folder, up.EXPORT_DB),
+                       [("a.jpg", U1), ("b.jpg", U2.lower())])
+        self.helper = FakeHelper({U1: asset(), U2: asset()})
+        for name, value in (("require_macos", lambda: None),
+                            ("build_helper", lambda: "/nonexistent"),
+                            ("run_helper", self.helper),
+                            ("osxphotos_snapshot", lambda f: None)):
+            patcher = mock.patch.object(up, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def replace(self, *extra):
+        return up.main(["photos-replace", self.folder, "--work", self.work,
+                        "--archive", self.archive, *extra])
+
+    def manifest(self):
+        with open(os.path.join(self.archive, "manifest.csv"),
+                  newline="") as f:
+            return list(csv.DictReader(f))
+
+    def test_export_uuids(self):
+        db = os.path.join(self.folder, "x.db")
+        make_export_db(db, [("sub/One.JPG", U1), ("two.jpg", U2),
+                            ("x/two.jpg", U1), ("bad.jpg", "not-a-uuid")])
+        found, missing = up.export_uuids(db, ["one.jpg", "two.jpg",
+                                              "bad.jpg", "nope.jpg"])
+        # Exact relative path wins over an ambiguous basename.
+        self.assertEqual(found, {"one.jpg": U1, "two.jpg": U2})
+        self.assertEqual(missing, ["bad.jpg", "nope.jpg"])
+        with self.assertRaises(up.Fail):
+            up.export_uuids(os.path.join(self.folder, "none.db"), ["a.jpg"])
+
+    def test_dry_run_only_checks(self):
+        self.assertEqual(self.replace("--dry-run"), 0)
+        self.assertEqual(self.helper.calls, ["check"])
+        self.assertFalse(os.path.exists(self.archive))
+
+    def test_refuses_edited_without_flag(self):
+        self.helper.assets[U2] = asset(edited=True)
+        self.assertEqual(self.replace(), 2)
+        self.assertEqual(self.helper.calls, ["check"])
+        self.assertFalse(os.path.exists(self.archive))
+        self.assertEqual(self.replace("--allow-edited", "--dry-run"), 0)
+
+    def test_refuses_live_photo(self):
+        self.helper.assets[U1] = asset(live=True)
+        self.assertEqual(self.replace(), 2)
+        self.assertNotIn("apply", self.helper.calls)
+
+    def test_replace_archives_then_skips_done(self):
+        self.assertEqual(self.replace(), 0)
+        self.assertEqual(self.helper.calls, ["check", "apply"])
+        rows = self.manifest()
+        self.assertEqual([r["file"] for r in rows], ["a.jpg", "b.jpg"])
+        self.assertEqual(rows[0]["photos_uuid"], U1)
+        self.assertEqual(rows[1]["photos_uuid"], U2)
+        self.assertEqual(list(rows[0]), up.MANIFEST_FIELDS)
+        self.assertEqual((rows[0]["original_pixels"],
+                          rows[0]["upscaled_pixels"]),
+                         ("800x600", "3200x2400"))
+        self.assertTrue(os.path.isfile(os.path.join(self.archive, "a.jpg")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.archive, "photos-replace.swift")))
+        with open(os.path.join(self.archive, "README.md")) as f:
+            readme = f.read()
+        for want in ("Why these files are here", "Revert to Original",
+                     "try again with a better upscaler", "2 photos"):
+            self.assertIn(want, readme)
+        self.helper.calls.clear()
+        self.assertEqual(self.replace(), 0)  # both already replaced
+        self.assertEqual(self.helper.calls, [])
+
+    def test_limit_and_partial_failure_keep_manifest_true(self):
+        self.helper.apply_status[U2] = "no-input"
+        self.assertEqual(self.replace(), 1)
+        self.assertEqual([r["photos_uuid"] for r in self.manifest()], [U1])
+        self.helper.apply_status.clear()
+        self.helper.calls.clear()
+        self.assertEqual(self.replace("--limit", "1"), 0)
+        self.assertEqual([r["photos_uuid"] for r in self.manifest()],
+                         [U1, U2])
+
+    def test_refuses_rotated_result(self):
+        fake_jpeg(os.path.join(self.work, "up", "m", "p000.jpg"), 3200, 2400,
+                  orientation=6)
+        self.assertEqual(self.replace("--dry-run"), 2)
+        self.assertEqual(self.helper.calls, [])
+
+    def test_refuses_archive_inside_folder(self):
+        self.archive = os.path.join(self.folder, "keep")
+        self.assertEqual(self.replace("--dry-run"), 2)
+
+    def test_result_path_must_stay_in_work_dir(self):
+        with open(os.path.join(self.work, "meta.json"), "w") as f:
+            json.dump({"items": [{"key": "p000", "file": "a.jpg", "w": 1,
+                                  "h": 1, "results": {"m": {
+                                      "path": "../photos/b.jpg", "w": 2,
+                                      "h": 2}}}]}, f)
+        self.assertEqual(self.replace("--dry-run"), 2)
+        self.assertEqual(self.helper.calls, [])
+
+    def test_compare_snapshots(self):
+        before = [{"uuid": U1, "date": "d", "albums": ["x", "y"],
+                   "width": 800}, {"uuid": U2, "title": "t"}]
+        after = [{"uuid": U1, "date": "d", "albums": ["y", "x"],
+                  "width": 3200}, {"uuid": U2, "title": "u"}]
+        self.assertEqual(up.compare_snapshots(before, after),
+                         [(U2, "title", "t", "u")])
+        self.assertEqual(up.compare_snapshots(before, after[:1])[-1],
+                         (U2, "photo", "present", "missing"))
+
+
+class PathTests(unittest.TestCase):
+    def test_inside(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        self.assertEqual(up.inside(d, "a/b.jpg"),
+                         os.path.join(os.path.realpath(d), "a", "b.jpg"))
+        for bad in ("../x.jpg", "/etc/passwd", ""):
+            with self.assertRaises(up.Fail):
+                up.inside(d, bad)
+        with self.assertRaises(up.Fail):
+            up.bare_name("x/y.jpg")
 
 
 if __name__ == "__main__":

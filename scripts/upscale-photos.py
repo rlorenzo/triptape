@@ -13,24 +13,39 @@ Subcommands (see .claude/skills/photo-upscale/SKILL.md for the workflow):
   apply  FOLDER --work DIR [--model M | --approved approved.json]
          Install approved results into FOLDER. The previous copy goes to the
          sibling folder FOLDER-preupscale and is never overwritten.
+  photos-replace FOLDER --work DIR --archive DIR [--approved approved.json |
+         --model M] [--allow-edited] [--limit N] [--dry-run]
+         macOS only. Save approved results into the Apple Photos library as
+         edits of the same photos (FOLDER must be an osxphotos export, which
+         records each file's Photos UUID). Originals are archived to --archive
+         with manifest.csv and README.md first; Photos keeps its own original
+         too (Edit > Revert to Original). --dry-run only checks access and
+         lists what would change.
 
 Selection (check, run, apply): --book reads pages[].photos[].file from a
 rendered book.json (cover pins are not in it); --cover and --files add names; with none
 of these every image in FOLDER is considered.
 
-Needs ffmpeg (run) and exiftool (apply). Upscayl is only needed for
---method upscayl; set --upscayl-bin / --upscayl-models or UPSCAYL_BIN /
-UPSCAYL_MODELS to override the macOS defaults. Python 3 stdlib only.
+Needs ffmpeg (run), exiftool (apply) and swiftc (photos-replace, from the
+Xcode command line tools). Upscayl is only needed for --method upscayl; set
+--upscayl-bin / --upscayl-models or UPSCAYL_BIN / UPSCAYL_MODELS to override
+the macOS defaults. Python 3 stdlib only.
 """
 import argparse
+import csv
+import datetime
+import filecmp
+import hashlib
 import html
 import json
 import os
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
+import urllib.parse
 
 THRESHOLD = 2600  # long side in px; below this a printed photo is "low res"
 MAX_LONG = 4000  # cap on an AI upscale's long side
@@ -46,7 +61,8 @@ MODELS = [
     "ultrasharp-4x",
     "digital-art-4x",
 ]
-UPSCAYL_BIN = "/Applications/Upscayl.app/Contents/Resources/bin/upscayl-bin"
+UPSCAYL_NAME = "upscayl-bin"
+UPSCAYL_BIN = "/Applications/Upscayl.app/Contents/Resources/bin/" + UPSCAYL_NAME
 UPSCAYL_MODELS = "/Applications/Upscayl.app/Contents/Resources/models"
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".heic", ".tif", ".tiff", ".webp")
 JPEG_EXT = (".jpg", ".jpeg")
@@ -54,6 +70,25 @@ JPEG_EXT = (".jpg", ".jpeg")
 
 class Fail(Exception):
     pass
+
+
+def inside(root, rel):
+    """Real path of `rel` under `root`; Fail if it would land outside root.
+
+    Every path built from file contents (meta.json, an approved list, a
+    book.json) goes through here before it is opened, copied or replaced."""
+    base = os.path.realpath(root)
+    path = os.path.realpath(os.path.join(base, rel))
+    if not path.startswith(base + os.sep):
+        raise Fail(f"refusing a path outside {root}: {rel!r}")
+    return path
+
+
+def bare_name(n):
+    """n when it is a plain file name (no directory part), else Fail."""
+    if not isinstance(n, str) or n in ("", ".", "..") or os.path.basename(n) != n:
+        raise Fail(f"unsafe file name: {n!r}")
+    return n
 
 
 # ---------------------------------------------------------------- image size
@@ -230,8 +265,8 @@ def need(tool, hint):
         raise Fail(f"{tool} not found on PATH. {hint}")
 
 
-def sh(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+def sh(cmd, env=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if r.returncode:
         raise Fail(f"{cmd[0]} failed: {(r.stderr or r.stdout).strip()[:400]}")
 
@@ -271,8 +306,12 @@ def upscale_one(args, orig_png, long, model, dst_jpg, web_jpg):
         return
     tmp_png = os.path.splitext(dst_jpg)[0] + ".png"
     try:
-        sh([args.upscayl_bin, "-i", orig_png, "-o", tmp_png, "-m",
-            args.upscayl_models, "-n", model, "-s", "4", "-f", "png"])
+        # Run by its fixed name from its own directory, so no path read from
+        # the environment or the command line becomes the program run.
+        bindir = os.path.dirname(os.path.abspath(args.upscayl_bin))
+        sh([UPSCAYL_NAME, "-i", orig_png, "-o", tmp_png, "-m",
+            args.upscayl_models, "-n", model, "-s", "4", "-f", "png"],
+           env=dict(os.environ, PATH=bindir))
         if not os.path.exists(tmp_png):
             raise Fail(f"upscayl wrote no output for {orig_png}")
         cap = args.max_long / (4 * long)
@@ -294,6 +333,8 @@ def cmd_run(args):
                 f"Upscayl binary not found at {args.upscayl_bin}. Install it "
                 "with `brew install --cask upscayl`, or pass --upscayl-bin / "
                 "set UPSCAYL_BIN; or use --method lanczos.")
+        if os.path.basename(args.upscayl_bin) != UPSCAYL_NAME:
+            raise Fail(f"--upscayl-bin must be a file named {UPSCAYL_NAME}.")
         if not os.path.isdir(args.upscayl_models):
             raise Fail(f"Upscayl models dir not found: {args.upscayl_models} "
                        "(pass --upscayl-models or set UPSCAYL_MODELS).")
@@ -480,9 +521,10 @@ def _js(obj):
 # --------------------------------------------------------------------- apply
 
 
-def cmd_apply(args):
-    need("exiftool", "Install exiftool (brew install exiftool).")
-    folder, work = os.path.abspath(args.folder), os.path.abspath(args.work)
+def approved_results(args, work):
+    """The approved (or selected) results in work/meta.json, in order:
+    [{file, model, item, res, src}] with src the result's real path, checked
+    to be inside the work dir. Skips are reported on stderr."""
     with open(os.path.join(work, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
     by_file = {i["file"]: i for i in meta["items"]}
@@ -496,10 +538,7 @@ def cmd_apply(args):
     if not wanted:
         raise Fail("Nothing to apply: no approved or selected photo is in "
                    "this work dir's meta.json.")
-    bak = args.backup_dir or folder.rstrip(os.sep) + "-preupscale"
-    if not args.dry_run:
-        os.makedirs(bak, exist_ok=True)
-    done = 0
+    out = []
     for n, model in wanted:
         it = by_file.get(n)
         if not it:
@@ -510,22 +549,35 @@ def cmd_apply(args):
         if not res:
             print(f"skip (no {model} result): {n}", file=sys.stderr)
             continue
-        if os.path.basename(n) != n or n in ("", ".", ".."):
-            raise Fail(f"unsafe file name in meta.json: {n!r}")
-        dst, saved = os.path.join(folder, n), os.path.join(bak, n)
         if not n.lower().endswith(JPEG_EXT):
             print(f"skip (not a JPEG, results are JPEG): {n}", file=sys.stderr)
             continue
+        out.append({"file": bare_name(n), "model": model, "item": it,
+                    "res": res, "src": inside(work, res["path"])})
+    return out
+
+
+def backup_dir(args, folder):
+    return args.backup_dir or folder.rstrip(os.sep) + "-preupscale"
+
+
+def cmd_apply(args):
+    need("exiftool", "Install exiftool (brew install exiftool).")
+    folder, work = os.path.abspath(args.folder), os.path.abspath(args.work)
+    plan = approved_results(args, work)
+    bak = backup_dir(args, folder)
+    if not args.dry_run:
+        os.makedirs(bak, exist_ok=True)
+    done = 0
+    for p in plan:
+        n, model, it, res = p["file"], p["model"], p["item"], p["res"]
+        dst, saved = inside(folder, n), inside(bak, n)
         if os.path.exists(saved):
             print(f"skip (already installed; backup exists): {n}")
             continue
         if not os.path.isfile(dst):
             print(f"skip (missing in folder): {n}", file=sys.stderr)
             continue
-        src = os.path.realpath(os.path.join(work, res["path"]))
-        work_real = os.path.realpath(work)
-        if os.path.commonpath([work_real, src]) != work_real:
-            raise Fail(f"unsafe result path in meta.json: {res['path']!r}")
         if args.dry_run:
             print(f"would install {n} ({model}) {it['w']}x{it['h']} -> "
                   f"{res['w']}x{res['h']}")
@@ -533,7 +585,7 @@ def cmd_apply(args):
         new = dst + ".new.jpg"
         backed_up = False
         try:
-            shutil.copy(src, new)
+            shutil.copy(p["src"], new)
             # Pixels are upright now: copy dates, GPS and camera from the
             # current copy and force Orientation to 1.
             sh(["exiftool", "-q", "-q", "-overwrite_original", "-TagsFromFile",
@@ -557,6 +609,428 @@ def cmd_apply(args):
     print(f"{done} installed; previous copies in {bak}. Rescan the photos "
           "folder before rendering.")
     return 0
+
+
+# ------------------------------------------------------------ photos-replace
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HELPER_SRC = os.path.join(HERE, "photos-replace.swift")
+HELPER = "triptape-photos-replace"
+EXPORT_DB = ".osxphotos_export.db"
+UUID_RE = re.compile(r"[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+MANIFEST_FIELDS = ["file", "photos_uuid", "library_filename", "taken",
+                   "original_pixels", "upscaled_pixels", "method"]
+# osxphotos query --json fields an edit must leave alone.
+VERIFY_FIELDS = ["date", "original_filename", "latitude", "longitude",
+                 "albums", "persons", "title", "description", "keywords",
+                 "favorite", "hidden"]
+
+
+def require_macos():
+    if sys.platform != "darwin":
+        raise Fail("photos-replace needs macOS (Apple Photos and PhotoKit).")
+
+
+def export_uuids(db, names):
+    """({name: Photos UUID}, [names not found]) from an osxphotos export
+    database (export_data.filepath is relative to the export folder). Opened
+    read-only."""
+    if not os.path.isfile(db):
+        raise Fail(f"No osxphotos export database at {db}. The folder must be "
+                   "an `osxphotos export`; or pass --export-db.")
+    uri = "file:" + urllib.parse.quote(os.path.abspath(db)) + "?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True)
+        try:
+            rows = con.execute("SELECT filepath, uuid FROM export_data").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise Fail(f"cannot read {db}: {e}") from e
+    exact, by_base = {}, {}
+    for fp, uuid in rows:
+        if not (isinstance(fp, str) and isinstance(uuid, str)
+                and UUID_RE.fullmatch(uuid)):
+            continue
+        exact[fp] = uuid.upper()
+        by_base.setdefault(os.path.basename(fp).lower(), set()).add(uuid.upper())
+    found, missing = {}, []
+    for n in names:
+        u = exact.get(n)
+        if u is None:
+            cands = by_base.get(n.lower(), set())
+            u = next(iter(cands)) if len(cands) == 1 else None
+        if u:
+            found[n] = u
+        else:
+            missing.append(n)
+    return found, missing
+
+
+def helper_dir():
+    """Local cache dir holding the compiled helper (never the NAS work dir)."""
+    return os.path.join(os.path.expanduser("~/Library/Caches"), "triptape",
+                        "photos-replace")
+
+
+def build_helper():
+    """Compile scripts/photos-replace.swift when it changed; returns its dir."""
+    need("swiftc", "Install the Xcode command line tools: xcode-select --install")
+    d = helper_dir()
+    os.makedirs(d, exist_ok=True)
+    with open(HELPER_SRC, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    stamp, exe = os.path.join(d, "source.sha256"), os.path.join(d, HELPER)
+    try:
+        with open(stamp, encoding="utf-8") as f:
+            if f.read().strip() == digest and os.access(exe, os.X_OK):
+                return d
+    except OSError:
+        pass
+    sh(["swiftc", "-O", HELPER_SRC, "-o", exe])
+    with open(stamp, "w", encoding="utf-8") as f:
+        f.write(digest)
+    return d
+
+
+def run_helper(mode, tsv, bindir, allow_edited=False):
+    """Run the helper in `check` (read only) or `apply` mode; returns
+    (exit code, its JSON lines)."""
+    cmd = [HELPER, "apply" if mode == "apply" else "check", tsv]
+    if allow_edited:
+        cmd.append("--allow-edited")
+    # Fixed program name, found only in the helper's own dir.
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       env=dict(os.environ, PATH=bindir))
+    recs = []
+    for line in r.stdout.splitlines():
+        try:
+            recs.append(json.loads(line))
+        except ValueError:
+            pass
+    if r.stderr.strip():
+        print(r.stderr.strip()[:400], file=sys.stderr)
+    return r.returncode, recs
+
+
+def helper_error(recs):
+    return next((x["error"] for x in recs if x.get("error")), None)
+
+
+def check_assets(plan, recs, allow_edited):
+    """Attach each photo's Photos record (from the helper's check) to the
+    plan. Fail, before anything is written, when one is missing, is not a
+    still photo, or already has an edit and allow_edited is off."""
+    err = helper_error(recs)
+    if err:
+        raise Fail(f"Photos check failed: {err}")
+    by_uuid = {x.get("uuid"): x for x in recs}
+    missing, live, edited, unreadable = [], [], [], []
+    for p in plan:
+        a = by_uuid.get(p["uuid"])
+        if not a or not a.get("found"):
+            missing.append(p["file"])
+            continue
+        p["asset"] = a
+        if not a.get("image") or a.get("live"):
+            live.append(p["file"])
+        if a.get("edited"):
+            edited.append(p["file"])
+        if not a.get("jpeg_readable"):
+            unreadable.append(p["file"])
+    problems = []
+    if missing:
+        problems.append("not found in the Photos library: " + ", ".join(missing))
+    if live:
+        problems.append("Live Photos and videos are not replaced (drop them "
+                        "from the approved list): " + ", ".join(live))
+    if unreadable:
+        problems.append("upscaled file not readable: " + ", ".join(unreadable))
+    if edited and not allow_edited:
+        problems.append(
+            "already edited in Photos (the upscale was made from the edited "
+            "version, and saving it replaces those edits, so they can no "
+            "longer be adjusted; Revert to Original still works). Pass "
+            "--allow-edited after the owner agrees: " + ", ".join(edited))
+    if problems:
+        raise Fail("\n".join(problems))
+    return edited
+
+
+def _taken(iso):
+    """'2015-11-13 10:54' local time from the helper's ISO date."""
+    try:
+        d = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return ""
+    return d.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def read_manifest(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def write_manifest(path, old, rows):
+    """Write `old` rows plus `rows`; a photo's newer row wins. Returns all."""
+    merged = {r["photos_uuid"]: r for r in old}
+    merged.update((r["photos_uuid"], r) for r in rows)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=MANIFEST_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(merged.values())
+    return list(merged.values())
+
+
+def write_archive_docs(archive, rows):
+    shutil.copy2(HELPER_SRC, os.path.join(archive, "photos-replace.swift"))
+    with open(os.path.join(archive, "README.md"), "w", encoding="utf-8") as f:
+        f.write(archive_readme(rows, datetime.date.today().isoformat()))
+
+
+def archive_readme(rows, today):
+    """README.md for the archive folder: why the files are there, what was
+    done to the library, how to undo it and how to redo it later."""
+    methods = sorted({r["method"] for r in rows if r.get("method")})
+    return f"""# Photo originals kept before AI upscaling
+
+Last updated {today}. {len(rows)} photos (see `manifest.csv`).
+
+## Why these files are here
+
+These photos in the Apple Photos library were low resolution (shared-album,
+social-media or messaging copies), so they printed soft in a photo book. They
+were enlarged with an AI upscaler, and the enlarged versions were saved into
+the Photos library in place of the small ones.
+
+The files in this folder are the untouched originals, exactly as exported from
+the library before that. They are kept so the enlargement can be redone if
+upscaling tools get better.
+
+- `manifest.csv`: one row per photo with the file name here, the Photos
+  library UUID, the library file name, the date taken, the original and
+  upscaled pixel sizes and the method used.
+- `photos-replace.swift`: the program that saved the upscaled versions into
+  Photos.
+
+## What was done to the Photos library
+
+Each upscaled picture was saved as an **edit** of the existing library photo
+(through Apple's PhotoKit), not as a new photo. The photo keeps its date,
+location, people, albums, caption, favourite flag and original file name, and
+nothing was deleted.
+
+Method: {"; ".join(methods) or "see manifest.csv"}. Results are upright JPEGs
+with the long side capped at 4000 px.
+
+## How to undo it
+
+Photos keeps its own copy of the original: open the photo in Photos, choose
+Edit, then **Revert to Original**. That brings the small version back. The
+files here are a second copy.
+
+## How to try again with a better upscaler
+
+1. Upscale the files in this folder with the new tool. Keep the same file
+   names and save upright JPEGs (rotation baked in, EXIF Orientation 1).
+2. With the TripTape repository (see its `photo-upscale` skill): run
+   `scripts/upscale-photos.py run` on this folder, then `photos-replace` on
+   it with `--allow-edited` (each photo now carries the earlier edit),
+   `--export-db` pointing at the original export folder's
+   `.osxphotos_export.db` (the file names here match it) and a new
+   `--archive` folder.
+3. Without it: make a tab-separated list, one line per photo: the
+   `photos_uuid` from `manifest.csv`, a tab, the full path of the new file, a
+   tab, the model name. Then on a Mac signed in to the library:
+   `swiftc -O photos-replace.swift -o photos-replace`,
+   `./photos-replace check list.tsv` (reads only), then
+   `./photos-replace apply list.tsv --allow-edited`.
+   The terminal app needs Photos access (System Settings > Privacy &
+   Security > Photos). Test with one photo first.
+4. Check a few photos in Photos. The new version replaces the previous edit;
+   Revert to Original still returns the small original.
+
+## Things to know
+
+- AI upscaling ruins small faces. Large group photos were left out on
+  purpose. Look at faces at full size before replacing anything.
+- The library can hand out a different-sized copy than the one first checked
+  (iCloud keeps several), so sizes here may differ slightly from the
+  library's.
+"""
+
+
+def archive_originals(plan, archive, folder, bak):
+    """Copy each photo's pre-upscale file into the archive (never
+    overwriting a different file) and return manifest rows."""
+    os.makedirs(archive, exist_ok=True)
+    rows = []
+    for p in plan:
+        n = p["file"]
+        pre = inside(bak, n)
+        src = pre if os.path.isfile(pre) else inside(folder, n)
+        dst = inside(archive, n)
+        if os.path.exists(dst):
+            if not filecmp.cmp(src, dst, shallow=False):
+                raise Fail(f"{dst} already exists and differs from {src}; "
+                           "move it aside or pick another --archive.")
+        else:
+            shutil.copy2(src, dst)
+        size = image_size(dst) or (p["item"]["w"], p["item"]["h"])
+        if max(size) != max(p["item"]["w"], p["item"]["h"]):
+            print(f"warning: archived {n} is {size[0]}x{size[1]}, but the "
+                  f"upscale was made from {p['item']['w']}x{p['item']['h']}",
+                  file=sys.stderr)
+        a = p.get("asset", {})
+        rows.append({
+            "file": n, "photos_uuid": p["uuid"],
+            "library_filename": a.get("filename", ""),
+            "taken": _taken(a.get("taken", "")),
+            "original_pixels": f"{size[0]}x{size[1]}",
+            "upscaled_pixels": f"{p['res']['w']}x{p['res']['h']}",
+            "method": f"Upscayl {p['model']}"})
+    return rows
+
+
+def osxphotos_snapshot(uuid_file):
+    """osxphotos query --json for the UUIDs, or None without osxphotos."""
+    if not shutil.which("osxphotos"):
+        return None
+    r = subprocess.run(["osxphotos", "query", "--uuid-from-file", uuid_file,
+                        "--json"], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def compare_snapshots(before, after):
+    """[(uuid, field, before, after)] for VERIFY_FIELDS that changed."""
+    old = {p.get("uuid"): p for p in before}
+    diffs = []
+    seen = set()
+    for q in after:
+        u = q.get("uuid")
+        seen.add(u)
+        p = old.get(u)
+        if p is None:
+            continue
+        for k in VERIFY_FIELDS:
+            a, b = p.get(k), q.get(k)
+            if isinstance(a, list) and isinstance(b, list):
+                a, b = sorted(map(str, a)), sorted(map(str, b))
+            if a != b:
+                diffs.append((u, k, a, b))
+    diffs += [(u, "photo", "present", "missing") for u in old if u not in seen]
+    return diffs
+
+
+def cmd_photos_replace(args):
+    require_macos()
+    folder, work = os.path.abspath(args.folder), os.path.abspath(args.work)
+    archive = os.path.abspath(args.archive)
+    for d, what in ((folder, "photos folder"), (work, "work dir")):
+        rd, ra = os.path.realpath(d), os.path.realpath(archive)
+        if os.path.commonpath([rd, ra]) == rd:
+            raise Fail(f"--archive must not be the {what} or inside it.")
+    plan = approved_results(args, work)
+    manifest = os.path.join(archive, "manifest.csv")
+    prior = read_manifest(manifest)
+    done = {r["photos_uuid"] for r in prior}
+    uuids, missing = export_uuids(
+        args.export_db or os.path.join(folder, EXPORT_DB),
+        [p["file"] for p in plan])
+    if missing:
+        raise Fail("no Photos UUID in the export database for: "
+                   + ", ".join(missing))
+    todo = []
+    for p in plan:
+        p["uuid"] = uuids[p["file"]]
+        if p["model"] == "lanczos":
+            print(f"skip (plain enlarge, nothing gained in the library): "
+                  f"{p['file']}", file=sys.stderr)
+        elif p["uuid"] in done and not args.allow_edited:
+            print(f"skip (already replaced, in {manifest}; --allow-edited "
+                  f"replaces it again): {p['file']}")
+        elif jpeg_orientation(p["src"]) != 1:
+            raise Fail(f"{p['src']} is not an upright JPEG (EXIF Orientation "
+                       "must be 1 or absent).")
+        elif any(c in p["src"] for c in "\t\n\r"):
+            raise Fail(f"tab or newline in a path: {p['src']!r}")
+        else:
+            todo.append(p)
+    if args.limit:
+        todo = todo[:args.limit]
+    if not todo:
+        print("Nothing to replace.")
+        return 0
+    tsv = os.path.join(work, "photos-replace.tsv")
+    with open(tsv, "w", encoding="utf-8") as f:
+        for p in todo:
+            f.write(f"{p['uuid']}\t{p['src']}\t{model_dir(p['model'])}\n")
+    bindir = build_helper()
+    _, recs = run_helper("check", tsv, bindir)
+    edited = check_assets(todo, recs, args.allow_edited)
+    for p in todo:
+        a = p["asset"]
+        print(f"{'would replace' if args.dry_run else 'replace'} {p['file']} "
+              f"({p['uuid']}): {a['width']}x{a['height']} -> "
+              f"{p['res']['w']}x{p['res']['h']}"
+              + (" [replaces an earlier edit]" if p["file"] in edited else ""))
+    if args.dry_run:
+        print(f"Dry run: Photos access OK, {len(todo)} photo(s) would change. "
+              "Nothing was written to the library or the archive.")
+        return 0
+    # Archive, manifest and README come first; afterwards the manifest keeps
+    # only the photos Photos actually saved.
+    rows = archive_originals(todo, archive, folder,
+                             backup_dir(args, folder))
+    write_archive_docs(archive, write_manifest(manifest, prior, rows))
+    print(f"Archived {len(rows)} original(s) to {archive}")
+    uuid_file = os.path.join(work, "photos-replace-uuids.txt")
+    with open(uuid_file, "w", encoding="utf-8") as f:
+        f.write("".join(p["uuid"] + "\n" for p in todo))
+    before = None if args.no_verify else osxphotos_snapshot(uuid_file)
+    rc, recs = run_helper("apply", tsv, bindir, args.allow_edited)
+    replaced = [x for x in recs if x.get("status") == "replaced"]
+    for x in recs:
+        if x.get("status") and x["status"] != "replaced":
+            print(f"{x['status']}: {x.get('uuid')}", file=sys.stderr)
+    if len(replaced) < len(todo):
+        ok = {x["uuid"] for x in replaced}
+        write_archive_docs(archive, write_manifest(
+            manifest, prior, [r for r in rows if r["photos_uuid"] in ok]))
+    if rc or not replaced:
+        raise Fail(f"Photos did not save the edits: "
+                   f"{helper_error(recs) or 'see above'}. The archive is in "
+                   f"{archive}; the library is unchanged.")
+    print(f"Replaced {len(replaced)} of {len(todo)} photo(s) in Photos.")
+    after = None if before is None else osxphotos_snapshot(uuid_file)
+    if after is not None:
+        diffs = compare_snapshots(before, after)
+        for u, k, a, b in diffs:
+            print(f"  changed {k} on {u}: {a!r} -> {b!r}", file=sys.stderr)
+        print(f"Metadata check (osxphotos): {len(diffs)} difference(s) in "
+              + ", ".join(VERIFY_FIELDS) + ".")
+    else:
+        print("Verify: osxphotos query --uuid-from-file "
+              f"{uuid_file} --json, and compare date, original_filename, "
+              "location, albums and persons with a query from before.")
+    print("Undo one photo in Photos with Edit > Revert to Original.")
+    return 1 if len(replaced) < len(todo) else 0
+
+
+def jpeg_orientation(path):
+    """EXIF Orientation of a JPEG (1 when absent); None if not a JPEG."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1 << 20)
+    except OSError:
+        return None
+    j = _jpeg_size(head)
+    return j[2] if j else None
 
 
 # ---------------------------------------------------------------------- main
@@ -609,6 +1083,27 @@ def build_parser():
     a.add_argument("--backup-dir", help="default: FOLDER-preupscale (sibling)")
     a.add_argument("--dry-run", action="store_true")
     a.set_defaults(fn=cmd_apply)
+    pr = sub.add_parser("photos-replace", help="save approved results into "
+                        "Apple Photos as edits (macOS)")
+    add_selection(pr)
+    pr.add_argument("--work", required=True)
+    pr.add_argument("--archive", required=True, help="folder for the "
+                    "originals, manifest.csv and README.md (owner's choice)")
+    pr.add_argument("--model", help="model to use (default: the first result "
+                    "of each photo)")
+    pr.add_argument("--approved", help="JSON from the page's Copy button")
+    pr.add_argument("--export-db", help=f"default: FOLDER/{EXPORT_DB}")
+    pr.add_argument("--backup-dir", help="where apply kept the folder's "
+                    "originals (default: FOLDER-preupscale)")
+    pr.add_argument("--allow-edited", action="store_true",
+                    help="also replace photos that already have an edit")
+    pr.add_argument("--limit", type=int, help="only the first N (use 1 to "
+                    "test on one photo)")
+    pr.add_argument("--no-verify", action="store_true",
+                    help="skip the osxphotos before/after metadata check")
+    pr.add_argument("--dry-run", action="store_true",
+                    help="check Photos access and list changes; write nothing")
+    pr.set_defaults(fn=cmd_photos_replace)
     return ap
 
 
