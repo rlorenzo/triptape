@@ -172,6 +172,11 @@ impl Events {
         Some((first, last))
     }
 
+    /// Whether the events span more than one year, so their dates say it.
+    fn spans_years(&self) -> bool {
+        self.whole_span().is_some_and(|(a, b)| a.year() != b.year())
+    }
+
     /// The book's date line: the year when every event is in one (`2026`),
     /// else the first and last year (`2025–2026`).
     pub fn date_line(&self) -> Option<String> {
@@ -188,7 +193,7 @@ impl Events {
     /// left to the cover unless the events span more than one.
     pub fn heading(&self, i: usize) -> String {
         let spans = self.spans_of(i);
-        let with_year = self.whole_span().is_some_and(|(a, b)| a.year() != b.year());
+        let with_year = self.spans_years();
         // Never empty: `validate` gives every event a stretch.
         let dates = dates_label(&spans, with_year).unwrap_or_default();
         match self.events[i].name.trim() {
@@ -623,22 +628,19 @@ pub fn film_plan(plan: &Plan, assets: &[Asset], events: &Events) -> (Plan, usize
     // Stable: within an event the plan's own order (and the owner's moves)
     // stands.
     out.hero.sort_by_key(|e| event_of[e.asset_id.as_str()]);
-    let with_year = events
-        .whole_span()
-        .is_some_and(|(a, b)| a.year() != b.year());
+    let with_year = events.spans_years();
     let mut members: Vec<Vec<String>> = vec![vec![]; events.events.len()];
     for id in plan.chapters.iter().flat_map(|c| &c.asset_ids) {
         if let Some(&i) = event_of.get(id.as_str()) {
             members[i].push(id.clone());
         }
     }
-    let shown: std::collections::HashSet<usize> = out
-        .hero
-        .iter()
-        .map(|e| event_of[e.asset_id.as_str()])
-        .collect();
+    let mut shown = vec![false; events.events.len()];
+    for e in &out.hero {
+        shown[event_of[e.asset_id.as_str()]] = true;
+    }
     out.chapters = (0..events.events.len())
-        .filter(|i| shown.contains(i))
+        .filter(|&i| shown[i])
         .map(|i| {
             let name = events.events[i].name.trim();
             let dates = dates_label(&events.spans_of(i), with_year);

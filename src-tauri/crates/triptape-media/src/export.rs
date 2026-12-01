@@ -850,9 +850,10 @@ fn export_inner(
         chunk_cache: None,
     };
 
-    // Map card once, shared by the hero film and the book map page.
+    // Map card once, shared by the hero film and the book map page. A year
+    // in review draws no route in either.
     let mut map_card: Option<PathBuf> = None;
-    if !plan.map_polyline.is_empty() {
+    if opts.events.is_none() && !plan.map_polyline.is_empty() {
         let card = work.join("route_card.png");
         let (card_w, card_h) = opts.resolution.dims();
         match crate::map::save_route_card(&plan.map_polyline, &[], card_w, card_h, &card) {
@@ -873,30 +874,40 @@ fn export_inner(
     )?;
 
     // Keepsake 1 — Trip Video.
+    // A year in review: the film is told event by event too, and it is
+    // judged by the shots the events keep, not by the whole plan.
+    let film_plan = opts
+        .events
+        .as_ref()
+        .map(|ev| triptape_core::events::film_plan(plan, assets, ev));
+    let (video_tier, video_reason) = match &film_plan {
+        Some((film, _)) if film.hero.is_empty() => (
+            "disabled",
+            "No selected shot was taken on a day the events cover".to_string(),
+        ),
+        Some((film, _)) => {
+            let e = plan_eligibility(distinct_assets(&film.hero), photos, film.chapters.len());
+            (e.video, e.video_reason)
+        }
+        None => (elig.video, elig.video_reason.clone()),
+    };
     if opts.only != "all" && opts.only != "video" {
         report.skipped.push(Skipped {
             keepsake: "video".into(),
             reason: format!("not selected (--only {})", opts.only),
         });
-    } else if elig.video == "disabled" {
+    } else if video_tier == "disabled" {
         report.skipped.push(Skipped {
             keepsake: "video".into(),
-            reason: elig.video_reason.clone(),
+            reason: video_reason,
         });
     } else {
-        // A year in review: the film is told event by event too.
-        let film_plan = opts.events.as_ref().map(|ev| {
-            let (film, dropped) = triptape_core::events::film_plan(plan, assets, ev);
-            if dropped > 0 {
-                report.fallbacks.push(format!(
-                    "video: {dropped} shots were taken on days outside every event and are left out"
-                ));
-            }
-            film
-        });
-        let plan = film_plan.as_ref().unwrap_or(plan);
-        // A year's travels are not one route.
-        let map_card = map_card.as_deref().filter(|_| film_plan.is_none());
+        if let Some((_, dropped)) = film_plan.as_ref().filter(|(_, d)| *d > 0) {
+            report.fallbacks.push(format!(
+                "video: {dropped} shots were taken on days outside every event and are left out"
+            ));
+        }
+        let plan = film_plan.as_ref().map_or(plan, |(film, _)| film);
         let resolved: Vec<ResolvedEntry> = plan
             .hero
             .iter()
@@ -911,12 +922,12 @@ fn export_inner(
             caps,
             plan,
             &resolved,
-            map_card,
+            map_card.as_deref(),
             &scratch.join("video"),
             &staged_video.join(&film_name),
             &VideoOptions {
                 trip_name: opts.trip_name.clone(),
-                short_mode: elig.video == "short",
+                short_mode: video_tier == "short",
                 music_paths: opts.music_paths.clone(),
                 keep_ambience: opts.keep_ambience,
                 live_collages: opts.live_collages,
@@ -927,8 +938,14 @@ fn export_inner(
                 resolution: opts.resolution,
                 jobs: opts.jobs,
                 map_style: opts.map_style,
-                hop_clips: opts.hop_clips.clone(),
-                journey: journey(),
+                // A year's travels are not one journey: no hops, no
+                // closing route.
+                hop_clips: if film_plan.is_none() {
+                    opts.hop_clips.clone()
+                } else {
+                    vec![]
+                },
+                journey: if film_plan.is_none() { journey() } else { None },
                 route_stops: if opts.itinerary.is_some() {
                     vec![]
                 } else {
