@@ -114,6 +114,34 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.d)), before)
         self.assertFalse(os.path.exists(self.d + "-preupscale"))
 
+    @unittest.skipUnless(HAVE_EXIFTOOL, "exiftool not installed")
+    def test_apply_installs_with_backup_once(self):
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work)
+        bak = os.path.join(work, "bak")
+        os.makedirs(os.path.join(work, "up", "m"))
+        make_jpeg(os.path.join(work, "up", "m", "p000.jpg"), 3200, 2400)
+        with open(os.path.join(work, "meta.json"), "w") as f:
+            json.dump({"items": [{
+                "key": "p000", "file": "small.jpg", "w": 800, "h": 600,
+                "results": {"m": {"path": "up/m/p000.jpg", "w": 3200,
+                                  "h": 2400}}}]}, f)
+        argv = ["apply", self.d, "--work", work, "--backup-dir", bak]
+        self.assertEqual(up.main(argv), 0)
+        small = os.path.join(self.d, "small.jpg")
+        self.assertEqual(up.image_size(small), (3200, 2400))
+        self.assertEqual(up.image_size(os.path.join(bak, "small.jpg")),
+                         (800, 600))
+        self.assertEqual(sorted(os.listdir(self.d)),
+                         ["big.jpg", "book.json", "small.jpg"])
+        # A second apply finds the backup and leaves both copies alone.
+        with open(os.path.join(bak, "small.jpg"), "rb") as f:
+            saved = f.read()
+        self.assertEqual(up.main(argv), 0)
+        with open(os.path.join(bak, "small.jpg"), "rb") as f:
+            self.assertEqual(f.read(), saved)
+        self.assertEqual(up.image_size(small), (3200, 2400))
+
 
 class PageTests(unittest.TestCase):
     def test_site_is_written_and_escaped(self):
@@ -285,6 +313,18 @@ class PhotosReplaceTests(unittest.TestCase):
         self.assertEqual(self.replace("--limit", "1"), 0)
         self.assertEqual([r["photos_uuid"] for r in self.manifest()],
                          [U1, U2])
+
+    def test_failed_apply_writes_no_manifest(self):
+        self.helper.apply_status[U1] = "no-input"
+        self.helper.apply_status[U2] = "no-input"
+        self.assertEqual(self.replace(), 2)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.archive, "manifest.csv")))
+
+    def test_limit_below_one_is_refused(self):
+        for n in ("0", "-1"):
+            self.assertEqual(self.replace("--limit", n), 2)
+        self.assertEqual(self.helper.calls, [])
 
     def test_refuses_rotated_result(self):
         fake_jpeg(os.path.join(self.work, "up", "m", "p000.jpg"), 3200, 2400,

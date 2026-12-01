@@ -146,6 +146,11 @@ func run() {
             emit(["uuid": l.uuid, "status": "missing"])
             continue
         }
+        // A still JPEG edit must never land on a video or Live Photo.
+        if a.mediaType != .image || a.mediaSubtypes.contains(.photoLive) {
+            emit(["uuid": l.uuid, "status": "skipped-nonstill"])
+            continue
+        }
         if a.hasAdjustments && !allowEdited {
             emit(["uuid": l.uuid, "status": "skipped-edited"])
             continue

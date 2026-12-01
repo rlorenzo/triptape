@@ -18,7 +18,8 @@ Subcommands (see .claude/skills/photo-upscale/SKILL.md for the workflow):
          macOS only. Save approved results into the Apple Photos library as
          edits of the same photos (FOLDER must be an osxphotos export, which
          records each file's Photos UUID). Originals are archived to --archive
-         with manifest.csv and README.md first; Photos keeps its own original
+         first; manifest.csv and README.md then list the photos Photos saved.
+         Photos keeps its own original
          too (Edit > Revert to Original). --dry-run only checks access and
          lists what would change.
 
@@ -92,6 +93,8 @@ def bare_name(n):
 
 
 # ---------------------------------------------------------------- image size
+# JPEG and PNG headers are parsed here rather than with one ffprobe/exiftool
+# process per file: `check` reads a whole book's photos, often over a NAS.
 
 
 def _jpeg_size(data):
@@ -108,6 +111,8 @@ def _jpeg_size(data):
             i += 1
             continue
         seg = struct.unpack(">H", data[i + 2 : i + 4])[0]
+        if seg < 2:
+            return None  # corrupt length; it counts its own two bytes
         body = data[i + 4 : i + 2 + seg]
         if marker == 0xE1 and body[:6] == b"Exif\0\0":
             orient = _exif_orientation(body[6:]) or orient
@@ -178,6 +183,17 @@ def _probe_size(path):
     w, h = s["width"], s["height"]
     rot = int((s.get("side_data_list") or [{}])[0].get("rotation", 0))
     return (h, w) if abs(rot) % 180 == 90 else (w, h)
+
+
+def jpeg_orientation(path):
+    """EXIF Orientation of a JPEG (1 when absent); None if not a JPEG."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1 << 20)
+    except OSError:
+        return None
+    j = _jpeg_size(head)
+    return j[2] if j else None
 
 
 # ----------------------------------------------------------------- selection
@@ -366,7 +382,8 @@ def cmd_run(args):
     for r in todo:
         prior_item = old.get(r["file"])
         if prior_item:
-            key = prior_item["key"]
+            # meta.json may sit on a shared NAS: its key names files here.
+            key = bare_name(prior_item["key"])
         else:
             key = next(f"p{n:03d}" for n in range(len(used) + 1)
                        if f"p{n:03d}" not in used)
@@ -535,6 +552,9 @@ def approved_results(args, work):
     else:
         names = select_files(args, default=list(by_file))
         wanted = [(n, args.model) for n in names if n in by_file]
+    # One entry per photo: a duplicate would edit the same asset twice.
+    seen = set()
+    wanted = [w for w in wanted if not (w[0] in seen or seen.add(w[0]))]
     if not wanted:
         raise Fail("Nothing to apply: no approved or selected photo is in "
                    "this work dir's meta.json.")
@@ -593,8 +613,10 @@ def cmd_apply(args):
                 "-Orientation#=1", new])
             # Back up last: a backup marks the photo installed, so a failure
             # before the swap must not leave one behind.
-            shutil.copy2(dst, saved)
+            # Set first: a copy cut short must not leave a partial backup
+            # that later runs read as "already installed".
             backed_up = True
+            shutil.copy2(dst, saved)
             os.replace(new, dst)
         except BaseException:
             if backed_up and os.path.exists(saved):
@@ -696,7 +718,7 @@ def build_helper():
 def run_helper(mode, tsv, bindir, allow_edited=False):
     """Run the helper in `check` (read only) or `apply` mode; returns
     (exit code, its JSON lines)."""
-    cmd = [HELPER, "apply" if mode == "apply" else "check", tsv]
+    cmd = [HELPER, mode, tsv]
     if allow_edited:
         cmd.append("--allow-edited")
     # Fixed program name, found only in the helper's own dir.
@@ -938,7 +960,7 @@ def cmd_photos_replace(args):
     plan = approved_results(args, work)
     manifest = os.path.join(archive, "manifest.csv")
     prior = read_manifest(manifest)
-    done = {r["photos_uuid"] for r in prior}
+    already_replaced = {r["photos_uuid"] for r in prior}
     uuids, missing = export_uuids(
         args.export_db or os.path.join(folder, EXPORT_DB),
         [p["file"] for p in plan])
@@ -951,7 +973,7 @@ def cmd_photos_replace(args):
         if p["model"] == "lanczos":
             print(f"skip (plain enlarge, nothing gained in the library): "
                   f"{p['file']}", file=sys.stderr)
-        elif p["uuid"] in done and not args.allow_edited:
+        elif p["uuid"] in already_replaced and not args.allow_edited:
             print(f"skip (already replaced, in {manifest}; --allow-edited "
                   f"replaces it again): {p['file']}")
         elif jpeg_orientation(p["src"]) != 1:
@@ -961,7 +983,9 @@ def cmd_photos_replace(args):
             raise Fail(f"tab or newline in a path: {p['src']!r}")
         else:
             todo.append(p)
-    if args.limit:
+    if args.limit is not None:
+        if args.limit < 1:
+            raise Fail("--limit must be 1 or more.")
         todo = todo[:args.limit]
     if not todo:
         print("Nothing to replace.")
@@ -983,11 +1007,10 @@ def cmd_photos_replace(args):
         print(f"Dry run: Photos access OK, {len(todo)} photo(s) would change. "
               "Nothing was written to the library or the archive.")
         return 0
-    # Archive, manifest and README come first; afterwards the manifest keeps
-    # only the photos Photos actually saved.
+    # Originals are archived first; the manifest (which later runs read as
+    # "already replaced") is written only for photos Photos actually saved.
     rows = archive_originals(todo, archive, folder,
                              backup_dir(args, folder))
-    write_archive_docs(archive, write_manifest(manifest, prior, rows))
     print(f"Archived {len(rows)} original(s) to {archive}")
     uuid_file = os.path.join(work, "photos-replace-uuids.txt")
     with open(uuid_file, "w", encoding="utf-8") as f:
@@ -998,8 +1021,8 @@ def cmd_photos_replace(args):
     for x in recs:
         if x.get("status") and x["status"] != "replaced":
             print(f"{x['status']}: {x.get('uuid')}", file=sys.stderr)
-    if len(replaced) < len(todo):
-        ok = {x["uuid"] for x in replaced}
+    ok = {x["uuid"] for x in replaced}
+    if ok:
         write_archive_docs(archive, write_manifest(
             manifest, prior, [r for r in rows if r["photos_uuid"] in ok]))
     if rc or not replaced:
@@ -1020,17 +1043,6 @@ def cmd_photos_replace(args):
               "location, albums and persons with a query from before.")
     print("Undo one photo in Photos with Edit > Revert to Original.")
     return 1 if len(replaced) < len(todo) else 0
-
-
-def jpeg_orientation(path):
-    """EXIF Orientation of a JPEG (1 when absent); None if not a JPEG."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(1 << 20)
-    except OSError:
-        return None
-    j = _jpeg_size(head)
-    return j[2] if j else None
 
 
 # ---------------------------------------------------------------------- main
