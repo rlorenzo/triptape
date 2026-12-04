@@ -1987,8 +1987,9 @@ pub fn render_hero_video(
 
 /// Bake the lower-third PNG (1200x200 at 1080p, 2x that at 4K) onto `seg` in
 /// place (`overlay=48:H-160` in 1080p units, visible
-/// `between(t,0.3,segdur)`, capped at [`LOWER_THIRD_MAX_SECS`]). `caps.run` writes a partial sibling and
-/// renames, so a failure never leaves a torn segment.
+/// `between(t,0.3,segdur)`, capped at [`LOWER_THIRD_MAX_SECS`]). `caps.run`
+/// writes a partial sibling and renames, so a failure never leaves a torn
+/// segment.
 fn apply_lower_third(
     caps: &Capabilities,
     seg: &Path,
@@ -2006,26 +2007,31 @@ const LOWER_THIRD_CRF: u32 = 16;
 /// Longest the chapter label stays up. On a long segment (a flip-book clip)
 /// it would otherwise cover the content the whole time.
 const LOWER_THIRD_MAX_SECS: f64 = 6.0;
-/// A segment up to this long keeps the label for its whole length, so
-/// graphs (and cached overlay keys) for ordinary segments don't change.
+/// Slack added to [`LOWER_THIRD_MAX_SECS`]: a segment up to cap + slack
+/// (6.5 s) keeps the label for its whole length, so graphs (and cached
+/// overlay keys) for ordinary segments don't change.
 const LOWER_THIRD_SLACK_SECS: f64 = 0.5;
 /// Alpha fade-out at the end of a capped label.
 const LOWER_THIRD_FADE_SECS: f64 = 0.5;
 
 fn lower_third_graph(seg_dur: f64, res: Resolution) -> String {
     let k = res.scale();
-    if seg_dur <= LOWER_THIRD_MAX_SECS + LOWER_THIRD_SLACK_SECS {
-        // Byte-identical to the original graph: it feeds `overlay_key`.
-        return format!(
-            "[0:v][1:v]overlay={}:H-{}:format=yuv420:enable='between(t,0.3,{seg_dur:.3})'[v]",
-            48 * k,
-            160 * k,
-        );
-    }
-    let fade_start = LOWER_THIRD_MAX_SECS - LOWER_THIRD_FADE_SECS;
+    // A segment within the slack keeps the original graph byte for byte: it
+    // feeds `overlay_key`.
+    let (fade, label, end) = if seg_dur <= LOWER_THIRD_MAX_SECS + LOWER_THIRD_SLACK_SECS {
+        (String::new(), "[1:v]", seg_dur)
+    } else {
+        let st = LOWER_THIRD_MAX_SECS - LOWER_THIRD_FADE_SECS;
+        (
+            format!(
+                "[1:v]format=rgba,fade=t=out:st={st:.3}:d={LOWER_THIRD_FADE_SECS:.3}:alpha=1[lt];"
+            ),
+            "[lt]",
+            LOWER_THIRD_MAX_SECS,
+        )
+    };
     format!(
-        "[1:v]format=rgba,fade=t=out:st={fade_start:.3}:d={LOWER_THIRD_FADE_SECS:.3}:alpha=1[lt];\
-         [0:v][lt]overlay={}:H-{}:format=yuv420:enable='between(t,0.3,{LOWER_THIRD_MAX_SECS:.3})'[v]",
+        "{fade}[0:v]{label}overlay={}:H-{}:format=yuv420:enable='between(t,0.3,{end:.3})'[v]",
         48 * k,
         160 * k,
     )
