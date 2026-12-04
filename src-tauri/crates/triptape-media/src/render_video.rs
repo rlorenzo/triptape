@@ -1987,8 +1987,9 @@ pub fn render_hero_video(
 
 /// Bake the lower-third PNG (1200x200 at 1080p, 2x that at 4K) onto `seg` in
 /// place (`overlay=48:H-160` in 1080p units, visible
-/// `between(t,0.3,segdur)`). `caps.run` writes a partial sibling and
-/// renames, so a failure never leaves a torn segment.
+/// `between(t,0.3,segdur)`, capped at [`LOWER_THIRD_MAX_SECS`]). `caps.run`
+/// writes a partial sibling and renames, so a failure never leaves a torn
+/// segment.
 fn apply_lower_third(
     caps: &Capabilities,
     seg: &Path,
@@ -2003,10 +2004,34 @@ fn apply_lower_third(
 /// Quality of the re-encode that bakes a lower third into its segment.
 const LOWER_THIRD_CRF: u32 = 16;
 
+/// Longest the chapter label stays up. On a long segment (a flip-book clip)
+/// it would otherwise cover the content the whole time.
+const LOWER_THIRD_MAX_SECS: f64 = 6.0;
+/// Slack added to [`LOWER_THIRD_MAX_SECS`]: a segment up to cap + slack
+/// (6.5 s) keeps the label for its whole length, so graphs (and cached
+/// overlay keys) for ordinary segments don't change.
+const LOWER_THIRD_SLACK_SECS: f64 = 0.5;
+/// Alpha fade-out at the end of a capped label.
+const LOWER_THIRD_FADE_SECS: f64 = 0.5;
+
 fn lower_third_graph(seg_dur: f64, res: Resolution) -> String {
     let k = res.scale();
+    // A segment within the slack keeps the original graph byte for byte: it
+    // feeds `overlay_key`.
+    let (fade, label, end) = if seg_dur <= LOWER_THIRD_MAX_SECS + LOWER_THIRD_SLACK_SECS {
+        (String::new(), "[1:v]", seg_dur)
+    } else {
+        let st = LOWER_THIRD_MAX_SECS - LOWER_THIRD_FADE_SECS;
+        (
+            format!(
+                "[1:v]format=rgba,fade=t=out:st={st:.3}:d={LOWER_THIRD_FADE_SECS:.3}:alpha=1[lt];"
+            ),
+            "[lt]",
+            LOWER_THIRD_MAX_SECS,
+        )
+    };
     format!(
-        "[0:v][1:v]overlay={}:H-{}:format=yuv420:enable='between(t,0.3,{seg_dur:.3})'[v]",
+        "{fade}[0:v]{label}overlay={}:H-{}:format=yuv420:enable='between(t,0.3,{end:.3})'[v]",
         48 * k,
         160 * k,
     )
@@ -4649,6 +4674,31 @@ mod tests {
                 "{leaked} leaked into 4K graph: {uhd}"
             );
         }
+    }
+
+    #[test]
+    fn lower_third_short_segment_graph_is_unchanged() {
+        // Part of the segment-cache overlay key: must never drift.
+        assert_eq!(
+            lower_third_graph(3.0, Resolution::Hd1080),
+            "[0:v][1:v]overlay=48:H-160:format=yuv420:enable='between(t,0.3,3.000)'[v]"
+        );
+        assert_eq!(
+            lower_third_graph(6.5, Resolution::Uhd4k),
+            "[0:v][1:v]overlay=96:H-320:format=yuv420:enable='between(t,0.3,6.500)'[v]"
+        );
+    }
+
+    #[test]
+    fn lower_third_long_segment_is_capped_with_fade() {
+        assert_eq!(
+            lower_third_graph(13.6, Resolution::Hd1080),
+            "[1:v]format=rgba,fade=t=out:st=5.500:d=0.500:alpha=1[lt];\
+             [0:v][lt]overlay=48:H-160:format=yuv420:enable='between(t,0.3,6.000)'[v]"
+        );
+        let uhd = lower_third_graph(13.6, Resolution::Uhd4k);
+        assert!(uhd.contains("overlay=96:H-320"), "{uhd}");
+        assert!(!uhd.contains("13.6"), "{uhd}");
     }
 
     #[test]
