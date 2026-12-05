@@ -97,6 +97,9 @@ fn reel_slug(caption: Option<&str>, src: &Path) -> String {
     }
 }
 
+/// When the reel's place lower third leaves the screen.
+const PLACE_OVERLAY_END_SECS: f64 = 4.2;
+
 /// Burn a place lower-third into `out` for the first ~4 s, in place.
 fn burn_place_overlay(
     caps: &Capabilities,
@@ -112,7 +115,10 @@ fn burn_place_overlay(
             caps,
             out,
             &png,
-            "[1:v]scale=972:-2[png];[0:v][png]overlay=54:H-300:format=yuv420:enable='between(t,0.3,4.2)'[v]",
+            PLACE_OVERLAY_END_SECS,
+            &format!(
+                "[1:v]scale=972:-2[png];[0:v][png]overlay=54:H-300:format=yuv420:enable='between(t,0.3,{PLACE_OVERLAY_END_SECS})'[v]"
+            ),
             20,
             ffmpeg::FILM_1080P_MAX_KBPS,
         )
