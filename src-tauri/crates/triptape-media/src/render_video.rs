@@ -1998,7 +1998,14 @@ fn apply_lower_third(
     res: Resolution,
 ) -> Result<(), crate::MediaError> {
     let graph = lower_third_graph(seg_dur, res);
-    burn_png_overlay(caps, seg, png, seg_dur, &graph, LOWER_THIRD_CRF)
+    burn_png_overlay(
+        caps,
+        seg,
+        png,
+        lower_third_end(seg_dur),
+        &graph,
+        LOWER_THIRD_CRF,
+    )
 }
 
 /// Quality of the re-encode that bakes a lower third into its segment.
@@ -2014,12 +2021,29 @@ const LOWER_THIRD_SLACK_SECS: f64 = 0.5;
 /// Alpha fade-out at the end of a capped label.
 const LOWER_THIRD_FADE_SECS: f64 = 0.5;
 
+/// Whether a segment is long enough for its label to be capped.
+fn lower_third_capped(seg_dur: f64) -> bool {
+    seg_dur > LOWER_THIRD_MAX_SECS + LOWER_THIRD_SLACK_SECS
+}
+
+/// When the lower third leaves the screen: the segment's end, or
+/// [`LOWER_THIRD_MAX_SECS`] on a capped segment. It also bounds the looped
+/// PNG input, so a long segment doesn't decode label frames nobody sees.
+fn lower_third_end(seg_dur: f64) -> f64 {
+    if lower_third_capped(seg_dur) {
+        LOWER_THIRD_MAX_SECS
+    } else {
+        seg_dur
+    }
+}
+
 fn lower_third_graph(seg_dur: f64, res: Resolution) -> String {
     let k = res.scale();
+    let end = lower_third_end(seg_dur);
     // A segment within the slack keeps the original graph byte for byte: it
     // feeds `overlay_key`.
-    let (fade, label, end) = if seg_dur <= LOWER_THIRD_MAX_SECS + LOWER_THIRD_SLACK_SECS {
-        (String::new(), "[1:v]", seg_dur)
+    let (fade, label) = if !lower_third_capped(seg_dur) {
+        (String::new(), "[1:v]")
     } else {
         let st = LOWER_THIRD_MAX_SECS - LOWER_THIRD_FADE_SECS;
         (
@@ -2027,7 +2051,6 @@ fn lower_third_graph(seg_dur: f64, res: Resolution) -> String {
                 "[1:v]format=rgba,fade=t=out:st={st:.3}:d={LOWER_THIRD_FADE_SECS:.3}:alpha=1[lt];"
             ),
             "[lt]",
-            LOWER_THIRD_MAX_SECS,
         )
     };
     format!(
@@ -2088,7 +2111,7 @@ fn capped_overlay_args(
     args
 }
 
-/// Frame rate of the looped text PNG: it only has to match the film's.
+/// Frame rate of the looped text PNG: the film's, so a fade on it is smooth.
 const OVERLAY_PNG_FPS: u32 = 30;
 
 /// `png_secs` bounds the looped PNG input. Unbounded, `-loop 1` decodes
@@ -2147,7 +2170,7 @@ fn overlay_key(
         .args(&overlay_args(
             Path::new(KEY_IN),
             Path::new(KEY_PNG),
-            seg_dur,
+            lower_third_end(seg_dur),
             &lower_third_graph(seg_dur, opts.resolution),
             LOWER_THIRD_CRF,
         ));
@@ -4742,6 +4765,13 @@ mod tests {
         let uhd = lower_third_graph(13.6, Resolution::Uhd4k);
         assert!(uhd.contains("overlay=96:H-320"), "{uhd}");
         assert!(!uhd.contains("13.6"), "{uhd}");
+    }
+
+    #[test]
+    fn lower_third_end_bounds_the_png_to_the_cap() {
+        assert_eq!(lower_third_end(3.0), 3.0);
+        assert_eq!(lower_third_end(6.5), 6.5);
+        assert_eq!(lower_third_end(13.6), LOWER_THIRD_MAX_SECS);
     }
 
     #[test]
