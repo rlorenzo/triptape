@@ -112,6 +112,7 @@ fn burn_place_overlay(
             caps,
             out,
             &png,
+            4.2,
             "[1:v]scale=972:-2[png];[0:v][png]overlay=54:H-300:format=yuv420:enable='between(t,0.3,4.2)'[v]",
             20,
             ffmpeg::FILM_1080P_MAX_KBPS,
