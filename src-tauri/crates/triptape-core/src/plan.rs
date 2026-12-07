@@ -1827,8 +1827,10 @@ fn include_pins(
 /// its chapter, on its story track, captured no later than it. Story order
 /// alone can put a pin after a later shot: a stretch the cameras seemed
 /// apart (one phone's GPS stale on a ship) is told one track at a time,
-/// and a pin follows the whole other track. `None` when the pin has no
-/// capture time or nothing in its chapter and track came before it.
+/// and a pin follows the whole other track. If nothing in its chapter and
+/// track came before it, it lands right before the first one after it.
+/// `None` when the pin has no capture time or its chapter and track have
+/// no timed hero entries.
 fn pin_slot(
     hero: &[PlanEntry],
     pin: &Asset,
@@ -1839,17 +1841,22 @@ fn pin_slot(
     let t = pin.taken_at?;
     let pin_track = track.get(pin.id.as_str());
     let members: HashSet<&str> = chapter.asset_ids.iter().map(String::as_str).collect();
+    // Capture time of a hero entry in the pin's chapter and track.
+    let taken_on_track = |e: &PlanEntry| {
+        let id = e.asset_id.as_str();
+        if members.contains(id) && track.get(id) == pin_track {
+            by_id.get(id).and_then(|a| a.taken_at)
+        } else {
+            None
+        }
+    };
     hero.iter()
-        .rposition(|e| {
-            let id = e.asset_id.as_str();
-            members.contains(id)
-                && track.get(id) == pin_track
-                && by_id
-                    .get(id)
-                    .and_then(|a| a.taken_at)
-                    .is_some_and(|et| et <= t)
-        })
+        .rposition(|e| taken_on_track(e).is_some_and(|et| et <= t))
         .map(|i| i + 1)
+        .or_else(|| {
+            hero.iter()
+                .position(|e| taken_on_track(e).is_some_and(|et| et > t))
+        })
 }
 
 /// The lowest-scored hero pick in `id`'s chapter that the user did not
@@ -3337,6 +3344,21 @@ mod tests {
                 "IMG_1502.HEIC",
                 "IMG_5802.HEIC",
                 "IMG_5803.HEIC",
+                "IMG_5804.HEIC",
+                "IMG_1506.HEIC"
+            ]
+        );
+        // Park, 5 min: earlier than every park pick, so right before the
+        // first one, not after the city shot at 200.
+        let mut edits = PlanEdits::default();
+        edits.set_included("IMG_5801.HEIC".into(), true);
+        let out = apply_edits(&base, &assets, &edits);
+        assert_eq!(
+            hero_ids(&out),
+            [
+                "IMG_1502.HEIC",
+                "IMG_5801.HEIC",
+                "IMG_5802.HEIC",
                 "IMG_5804.HEIC",
                 "IMG_1506.HEIC"
             ]
