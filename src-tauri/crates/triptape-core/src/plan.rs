@@ -7,7 +7,7 @@
 //! Sec 5.4 degradation eligibility lives here too.
 
 use crate::clip_window::MAX_WINDOW_SECS;
-use crate::cluster::{day_of, gps_outliers_in, same_day, story_positions, story_tracks};
+use crate::cluster::{day_of, gps_outliers_in, same_day, story_tracks};
 use crate::embedding::{same_scene, Embedding};
 use crate::party::Track;
 use crate::types::{
@@ -1789,30 +1789,74 @@ fn include_pins(
     if edits.included.is_empty() {
         return;
     }
-    // Story positions over the project's assets; unknown assets sort last.
-    let pos = story_positions(assets);
+    // Story positions and tracks over the project's assets; unknown assets
+    // sort last.
+    let tracked = story_tracks(assets);
+    let track: HashMap<&str, Track> = tracked.iter().map(|(a, t)| (a.id.as_str(), *t)).collect();
+    let pos: HashMap<&str, usize> = tracked
+        .iter()
+        .enumerate()
+        .map(|(i, (a, _))| (a.id.as_str(), i))
+        .collect();
     let key_of = |id: &str| pos.get(id).copied().unwrap_or(usize::MAX);
     for id in &edits.included {
         let Some(asset) = by_id.get(id.as_str()) else {
             continue;
         };
-        if out.chapter_of(id).is_none()
-            || dead.contains(id.as_str())
-            || out.hero.iter().any(|e| e.asset_id == *id)
-        {
+        let Some(chapter) = out.chapter_of(id) else {
+            continue;
+        };
+        if dead.contains(id.as_str()) || out.hero.iter().any(|e| e.asset_id == *id) {
             continue;
         }
-        // Swaps keep their slot, so the hero may be out of story order:
-        // land right after the last entry earlier in story order, so
-        // nothing told before the pin plays after it.
-        let key = key_of(&asset.id);
-        let at = out
-            .hero
-            .iter()
-            .rposition(|e| key_of(&e.asset_id) < key)
-            .map_or(0, |i| i + 1);
+        let at = pin_slot(&out.hero, asset, chapter, by_id, &track).unwrap_or_else(|| {
+            // Swaps keep their slot, so the hero may be out of story
+            // order: land right after the last entry earlier in story
+            // order, so nothing told before the pin plays after it.
+            let key = key_of(&asset.id);
+            out.hero
+                .iter()
+                .rposition(|e| key_of(&e.asset_id) < key)
+                .map_or(0, |i| i + 1)
+        });
         out.hero.insert(at, user_hero_entry(asset));
     }
+}
+
+/// Where a pin lands by capture time: right after the last hero entry of
+/// its chapter, on its story track, captured no later than it. Story order
+/// alone can put a pin after a later shot: a stretch the cameras seemed
+/// apart (one phone's GPS stale on a ship) is told one track at a time,
+/// and a pin follows the whole other track. If nothing in its chapter and
+/// track came before it, it lands right before the first one after it.
+/// `None` when the pin has no capture time or its chapter and track have
+/// no timed hero entries.
+fn pin_slot(
+    hero: &[PlanEntry],
+    pin: &Asset,
+    chapter: &Chapter,
+    by_id: &HashMap<&str, &Asset>,
+    track: &HashMap<&str, Track>,
+) -> Option<usize> {
+    let t = pin.taken_at?;
+    let pin_track = track.get(pin.id.as_str());
+    let members: HashSet<&str> = chapter.asset_ids.iter().map(String::as_str).collect();
+    // Capture time of a hero entry in the pin's chapter and track.
+    let taken_on_track = |e: &PlanEntry| {
+        let id = e.asset_id.as_str();
+        if members.contains(id) && track.get(id) == pin_track {
+            by_id.get(id).and_then(|a| a.taken_at)
+        } else {
+            None
+        }
+    };
+    hero.iter()
+        .rposition(|e| taken_on_track(e).is_some_and(|et| et <= t))
+        .map(|i| i + 1)
+        .or_else(|| {
+            hero.iter()
+                .position(|e| taken_on_track(e).is_some_and(|et| et > t))
+        })
 }
 
 /// The lowest-scored hero pick in `id`'s chapter that the user did not
@@ -3265,6 +3309,60 @@ mod tests {
         edits.set_included("d".into(), true);
         let out = apply_edits(&base, &assets, &edits);
         assert_eq!(hero_ids(&out), ["e", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn pin_lands_by_capture_time_on_its_own_track() {
+        // A split day, told owner's city party first, then the park party.
+        // The film runs in capture order, so the hero interleaves them.
+        let assets = crate::party::tests::hong_kong();
+        let ids: Vec<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+        let co = ids
+            .iter()
+            .map(|id| (id.to_string(), "2024-05-01".to_string()))
+            .collect();
+        let mut base = build_plan(&assets, &co, &scored(&ids));
+        let by_name = |n: &str| assets.iter().find(|a| a.id == n).unwrap();
+        // City 0 min, park 55, park 155, city 200.
+        base.hero = [
+            "IMG_1502.HEIC",
+            "IMG_5802.HEIC",
+            "IMG_5804.HEIC",
+            "IMG_1506.HEIC",
+        ]
+        .iter()
+        .map(|n| plan_entry(by_name(n), None))
+        .collect();
+        let mut edits = PlanEdits::default();
+        // Park, 105 min: after the park shot at 55, before the one at 155.
+        // Story order alone put it after the city shot at 200.
+        edits.set_included("IMG_5803.HEIC".into(), true);
+        let out = apply_edits(&base, &assets, &edits);
+        assert_eq!(
+            hero_ids(&out),
+            [
+                "IMG_1502.HEIC",
+                "IMG_5802.HEIC",
+                "IMG_5803.HEIC",
+                "IMG_5804.HEIC",
+                "IMG_1506.HEIC"
+            ]
+        );
+        // Park, 5 min: earlier than every park pick, so right before the
+        // first one, not after the city shot at 200.
+        let mut edits = PlanEdits::default();
+        edits.set_included("IMG_5801.HEIC".into(), true);
+        let out = apply_edits(&base, &assets, &edits);
+        assert_eq!(
+            hero_ids(&out),
+            [
+                "IMG_1502.HEIC",
+                "IMG_5801.HEIC",
+                "IMG_5802.HEIC",
+                "IMG_5804.HEIC",
+                "IMG_1506.HEIC"
+            ]
+        );
     }
 
     #[test]

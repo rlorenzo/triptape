@@ -688,7 +688,7 @@ fn parties_in(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::AssetKind;
 
@@ -811,7 +811,7 @@ mod tests {
     /// A Hong Kong day: everyone on the ship at breakfast; the owner's
     /// phone (1xxx, captioned) and 7xxx tour the city while 5xxx and 6xxx
     /// spend the day at the park; everyone back on the ship at night.
-    fn hong_kong() -> Vec<Asset> {
+    pub(crate) fn hong_kong() -> Vec<Asset> {
         let mut v = vec![];
         let mut add = |name: &str, mins: i64, gps| v.push(shot(name, mins, Some(gps)));
         add("IMG_1500.HEIC", -60, SHIP);
