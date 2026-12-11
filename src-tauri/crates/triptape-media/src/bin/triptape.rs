@@ -277,15 +277,26 @@ fn scan_cmd(flags: &HashMap<String, String>) {
             false,
         ),
     };
+    let stored = db
+        .list_assets(&project.id)
+        .unwrap_or_else(|e| die("list assets", e));
+    // Canonical like the scan's paths, so assets stored under a raw folder
+    // path keep their ids and their Live Photo pairs.
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let known_pairs: Vec<livephoto::KnownPair> = stored
+        .iter()
+        .filter_map(|a| {
+            Some(livephoto::KnownPair {
+                still: canon(&a.path),
+                motion: canon(a.companion_path.as_deref()?),
+                confidence: a.pairing_confidence,
+            })
+        })
+        .collect();
     let mut ids = scan::AssetIds::new(
         &project.id,
         rescan,
-        db.list_assets(&project.id)
-            .unwrap_or_else(|e| die("list assets", e))
-            .into_iter()
-            // Canonical like the scan's paths, so assets stored under a
-            // raw folder path keep their ids.
-            .map(|a| (std::fs::canonicalize(&a.path).unwrap_or(a.path), a.id)),
+        stored.into_iter().map(|a| (canon(&a.path), a.id)),
     );
 
     let result = scan::scan_folder(&folder).unwrap_or_else(|e| die("scan", e));
@@ -332,8 +343,11 @@ fn scan_cmd(flags: &HashMap<String, String>) {
         }
     }
 
-    // Live Photo pairing over the enumerated stills/motions.
-    let pairing = livephoto::pair_live_photos(stills, motions);
+    // Live Photo pairing over the enumerated stills/motions. A rescan keeps
+    // the pairs the project already had (from an earlier scan or a pairing
+    // tool) that this scan's own rules would miss.
+    let pairing =
+        livephoto::keep_known_pairs(livephoto::pair_live_photos(stills, motions), &known_pairs);
     let paired_motion: HashMap<&Path, (&Path, PairingConfidence)> = pairing
         .pairs
         .iter()
