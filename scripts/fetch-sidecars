@@ -132,6 +132,17 @@ fetch_archive() {
   echo "$path"
 }
 
+# unzip_member <zip> <member>: print one member of a zip archive with
+# Python, for hosts without unzip.
+unzip_member() {
+  local py
+  py="$(command -v python3 || command -v python)" || {
+    echo "need unzip or Python to read $1" >&2
+    exit 2
+  }
+  "$py" -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$1" "$2"
+}
+
 # install_bin <name> <url> <archive-sha> <member> <bin-sha>: make
 # $OUT/<name>-<target><exe> the pinned binary, downloading only when the
 # installed copy is missing or does not match.
@@ -148,12 +159,13 @@ install_bin() {
   tmp="$dest.part"
   rm -f "$tmp"
   case "$archive" in
-    # GitHub's Windows image has no unzip; its tar is bsdtar, which reads zip.
+    # GitHub's Windows image has no unzip, and Git Bash's tar there is GNU
+    # tar, which cannot read zip: fall back to Python's zipfile.
     *.zip)
       if command -v unzip >/dev/null 2>&1; then
         unzip -p "$archive" "$member" >"$tmp"
       else
-        tar -xOf "$archive" "$member" >"$tmp"
+        unzip_member "$archive" "$member" >"$tmp"
       fi
       ;;
     *.tar.xz) tar -xJOf "$archive" "$member" >"$tmp" ;;
