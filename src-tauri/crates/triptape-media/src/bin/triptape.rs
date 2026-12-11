@@ -277,17 +277,20 @@ fn scan_cmd(flags: &HashMap<String, String>) {
             false,
         ),
     };
-    let stored = db
-        .list_assets(&project.id)
-        .unwrap_or_else(|e| die("list assets", e));
     // Canonical like the scan's paths, so assets stored under a raw folder
     // path keep their ids and their Live Photo pairs.
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let stored: Vec<(PathBuf, _)> = db
+        .list_assets(&project.id)
+        .unwrap_or_else(|e| die("list assets", e))
+        .into_iter()
+        .map(|a| (canon(&a.path), a))
+        .collect();
     let known_pairs: Vec<livephoto::KnownPair> = stored
         .iter()
-        .filter_map(|a| {
+        .filter_map(|(path, a)| {
             Some(livephoto::KnownPair {
-                still: canon(&a.path),
+                still: path.clone(),
                 motion: canon(a.companion_path.as_deref()?),
                 confidence: a.pairing_confidence,
             })
@@ -296,7 +299,7 @@ fn scan_cmd(flags: &HashMap<String, String>) {
     let mut ids = scan::AssetIds::new(
         &project.id,
         rescan,
-        stored.into_iter().map(|a| (canon(&a.path), a.id)),
+        stored.into_iter().map(|(path, a)| (path, a.id)),
     );
 
     let result = scan::scan_folder(&folder).unwrap_or_else(|e| die("scan", e));
