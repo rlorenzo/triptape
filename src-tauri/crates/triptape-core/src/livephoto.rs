@@ -146,6 +146,38 @@ pub fn pair_live_photos(stills: Vec<StillFile>, motions: Vec<MotionFile>) -> Pai
     result
 }
 
+/// A Live Photo pair the project already holds from an earlier scan or a
+/// pairing tool (stored still path, motion path and confidence).
+#[derive(Debug, Clone)]
+pub struct KnownPair {
+    pub still: PathBuf,
+    pub motion: PathBuf,
+    pub confidence: Option<PairingConfidence>,
+}
+
+/// Keep the project's existing pairs that this scan's own rules missed, so a
+/// rescan never splits a Live Photo into a still and a stray video. A known
+/// pair is restored only when both of its files are still here and neither
+/// was paired with something else this time; the scan's own pairs win.
+pub fn keep_known_pairs(mut result: PairingResult, known: &[KnownPair]) -> PairingResult {
+    for k in known {
+        let (Some(si), Some(mi)) = (
+            result.unpaired_stills.iter().position(|p| *p == k.still),
+            result.unpaired_motions.iter().position(|p| *p == k.motion),
+        ) else {
+            continue;
+        };
+        result.unpaired_stills.remove(si);
+        result.unpaired_motions.remove(mi);
+        result.pairs.push(LivePhotoPair {
+            still: k.still.clone(),
+            motion: k.motion.clone(),
+            confidence: k.confidence.unwrap_or(PairingConfidence::BasenameOnly),
+        });
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +285,54 @@ mod tests {
         for p in &r.pairs {
             assert_eq!(p.confidence, PairingConfidence::ContentId);
         }
+    }
+
+    fn known(s: &str, m: &str) -> KnownPair {
+        KnownPair {
+            still: PathBuf::from(s),
+            motion: PathBuf::from(m),
+            confidence: None,
+        }
+    }
+
+    #[test]
+    fn a_rescan_keeps_a_pair_its_own_rules_miss() {
+        // A pairing tool named the motion `<stem>-live.mov`: no shared stem,
+        // no content id, so the scan alone would leave both halves loose.
+        let r = pair_live_photos(
+            vec![still("/t/IMG_1.JPG", None)],
+            vec![motion("/t/IMG_1-live.mov", None, Some(2.9))],
+        );
+        assert!(r.pairs.is_empty());
+        let r = keep_known_pairs(r, &[known("/t/IMG_1.JPG", "/t/IMG_1-live.mov")]);
+        assert_eq!(r.pairs.len(), 1);
+        assert_eq!(r.pairs[0].motion, PathBuf::from("/t/IMG_1-live.mov"));
+        assert_eq!(r.pairs[0].confidence, PairingConfidence::BasenameOnly);
+        assert!(r.unpaired_stills.is_empty() && r.unpaired_motions.is_empty());
+    }
+
+    #[test]
+    fn a_known_pair_needs_both_files_and_never_steals_a_new_pair() {
+        // Motion gone: nothing to restore.
+        let r = keep_known_pairs(
+            pair_live_photos(vec![still("/t/A.JPG", None)], vec![]),
+            &[known("/t/A.JPG", "/t/A-live.mov")],
+        );
+        assert!(r.pairs.is_empty());
+        assert_eq!(r.unpaired_stills, vec![PathBuf::from("/t/A.JPG")]);
+        // The scan paired the still with its same-stem MOV: that pair stands.
+        let r = keep_known_pairs(
+            pair_live_photos(
+                vec![still("/t/B.JPG", None)],
+                vec![
+                    motion("/t/B.MOV", None, Some(2.0)),
+                    motion("/t/B-live.mov", None, Some(2.0)),
+                ],
+            ),
+            &[known("/t/B.JPG", "/t/B-live.mov")],
+        );
+        assert_eq!(r.pairs.len(), 1);
+        assert_eq!(r.pairs[0].motion, PathBuf::from("/t/B.MOV"));
+        assert_eq!(r.unpaired_motions, vec![PathBuf::from("/t/B-live.mov")]);
     }
 }
