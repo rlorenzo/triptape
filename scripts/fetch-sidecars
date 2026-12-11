@@ -148,7 +148,14 @@ install_bin() {
   tmp="$dest.part"
   rm -f "$tmp"
   case "$archive" in
-    *.zip) unzip -p "$archive" "$member" >"$tmp" ;;
+    # GitHub's Windows image has no unzip; its tar is bsdtar, which reads zip.
+    *.zip)
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -p "$archive" "$member" >"$tmp"
+      else
+        tar -xOf "$archive" "$member" >"$tmp"
+      fi
+      ;;
     *.tar.xz) tar -xJOf "$archive" "$member" >"$tmp" ;;
     *) echo "unknown archive type: $archive" >&2; exit 2 ;;
   esac
