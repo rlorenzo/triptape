@@ -279,7 +279,6 @@ const COLLAGE_FULL: &str = "The collage next to it is full (4 photos at most).";
 fn plays_alone_text(why: PlaysAlone) -> &'static str {
     match why {
         PlaysAlone::Clip => "Videos play on their own in the film.",
-        PlaysAlone::Motion => "Live Photos that play their motion play on their own.",
         PlaysAlone::Caption => {
             "Photos with a caption play on their own, so the caption fits one photo. Clear the caption to join it."
         }

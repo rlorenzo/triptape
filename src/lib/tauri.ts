@@ -452,7 +452,6 @@ const DEMO_FULL = "The collage next to it is full (4 photos at most).";
 /** Why a demo film pick always plays on its own (backend `plays_alone_because`). */
 function demoAloneBecause(e: StoryEntryView): string | undefined {
   if (e.kind === "video") return "Videos play on their own in the film.";
-  if (e.isLivePhoto) return "Live Photos that play their motion play on their own.";
   if (e.caption) return "Photos with a caption play on their own, so the caption fits one photo. Clear the caption to join it.";
   return undefined;
 }

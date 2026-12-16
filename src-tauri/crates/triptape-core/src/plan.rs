@@ -244,7 +244,7 @@ pub fn pano_motion(aspect: f64) -> PanoMotion {
     }
 }
 
-/// Whether a caption counts: any non-blank text. A captioned still plays
+/// Whether a caption counts: any non-blank text. A captioned photo plays
 /// solo so its words describe only that photo, never join a collage; the
 /// renderer and [`estimate_hero_secs`] both decide through this.
 pub fn has_caption(caption: Option<&str>) -> bool {
@@ -258,8 +258,8 @@ pub fn collage_hold_secs(n: usize, still_secs: f64) -> f64 {
 }
 
 /// Most other hero entries a collage may reach across: between its first
-/// and last member at most this many entries (clips, Live Photo motion,
-/// panoramas, captioned stills) play on their own. The collage plays at its
+/// and last member at most this many entries (clips, panoramas,
+/// captioned photos) play on their own. The collage plays at its
 /// first member's position, so no member moves earlier than this many
 /// segments (roughly 10-20 s of film), and never into another chapter.
 pub const COLLAGE_REACH: usize = 3;
@@ -294,9 +294,8 @@ pub struct GroupSlot<C> {
 /// Grouping slots for hero entries in playback order, given as
 /// `(asset id, chapter, candidacy, capture time)`, with the user's collage `edits`
 /// applied: a `solo` photo arrives ineligible, so it plays on its own, a
-/// [`Candidacy::IfJoined`] entry (captioned still, Live Photo motion) is
-/// eligible only when the user joined it to a neighbouring candidate, and a
-/// `joins` link between a photo and the previous collage photo sets its
+/// [`Candidacy::IfJoined`] entry (a captioned photo) is eligible only when
+/// the user joined it to a neighbouring candidate, and a `joins` link between a photo and the previous collage photo sets its
 /// `join_prev`. Links between
 /// photos that are no longer neighbouring collage photos (one was removed,
 /// captioned or set solo, or a photo now sits between them) do nothing,
@@ -374,36 +373,42 @@ pub fn within_window(a: Option<i64>, b: Option<i64>) -> bool {
 pub enum PlaysAlone {
     /// A video clip.
     Clip,
-    /// A Live Photo playing its motion.
-    Motion,
-    /// A still with a caption: a caption describes one photo.
+    /// A photo (still or Live Photo) with a caption: a caption describes
+    /// one photo.
     Caption,
     /// A panorama: it pans solo.
     Panorama,
 }
 
 /// Why a hero entry plays on its own without the user's say, if it does:
-/// only a still that is not a panorama and has no caption joins on its own.
+/// a photo that is not a panorama and has no caption joins on its own,
+/// whether it plays as a still or as a Live Photo (which then plays its
+/// motion in its collage cell, for a livelier film).
 /// A panorama reports [`PlaysAlone::Panorama`] whatever its caption, since a
 /// caption never makes it joinable.
 pub fn plays_alone(rendition: &Rendition, panorama: bool, captioned: bool) -> Option<PlaysAlone> {
     match rendition {
         Rendition::Clip { .. } => Some(PlaysAlone::Clip),
-        Rendition::Motion { .. } => Some(PlaysAlone::Motion),
-        Rendition::Still if panorama => Some(PlaysAlone::Panorama),
-        Rendition::Still if captioned => Some(PlaysAlone::Caption),
-        Rendition::Still => None,
+        Rendition::Still | Rendition::Motion { .. } => {
+            if panorama {
+                Some(PlaysAlone::Panorama)
+            } else if captioned {
+                Some(PlaysAlone::Caption)
+            } else {
+                None
+            }
+        }
     }
 }
 
 /// How a hero entry may take part in a collage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Candidacy {
-    /// A plain still: the planner groups it with its neighbours.
+    /// A plain photo, still or Live Photo: the planner groups it with its
+    /// neighbours (a Live Photo plays its motion in its cell).
     Plain,
-    /// A captioned still or a Live Photo playing its motion: plays on its
-    /// own unless the user joined it to a neighbour (the collage then
-    /// shows its caption, and a Live Photo plays its motion in its cell).
+    /// A captioned photo: plays on its own unless the user joined it to a
+    /// neighbour (the collage then shows its caption).
     IfJoined,
     /// A clip or a panorama: always plays on its own.
     Never,
@@ -414,7 +419,7 @@ impl Candidacy {
     pub fn of(why: Option<PlaysAlone>) -> Self {
         match why {
             None => Self::Plain,
-            Some(PlaysAlone::Motion | PlaysAlone::Caption) => Self::IfJoined,
+            Some(PlaysAlone::Caption) => Self::IfJoined,
             Some(PlaysAlone::Clip | PlaysAlone::Panorama) => Self::Never,
         }
     }
@@ -555,9 +560,9 @@ impl HeroGrouping {
     }
 
     /// Whether the hero entry is a partner [`Self::join_partner`] offers
-    /// under `collage`: a plain still not set solo by the user. Captioned
-    /// stills and Live Photo motion can be joined too (the CLI's `--join`),
-    /// but the editor does not offer them as neighbours.
+    /// under `collage`: a plain photo not set solo by the user. Captioned
+    /// photos can be joined too (the CLI's `--join`), but the editor does
+    /// not offer them as neighbours.
     fn collage_photo(&self, hero_index: usize, collage: &CollageEdits) -> bool {
         self.alone[hero_index].is_none() && !collage.is_solo(&self.ids[hero_index])
     }
@@ -826,11 +831,11 @@ enum Seg<'c> {
 
 /// Estimated rendered seconds for hero entries in story order, as the
 /// renderer builds them: the fixed cards around the entries, same-chapter
-/// stills grouped into collages by [`collage_groups`], clips padded to
+/// photos grouped into collages by [`collage_groups`], clips padded to
 /// [`MIN_SEGMENT_SECS`], and every cut overlapped by the transition the
 /// renderer assigns it (opening and closing cut 0.7 s, chapter breaks and
 /// card cuts cycling 0.8/0.5/0.5 s, others ~0.54 s). Panoramas and
-/// captioned stills (`captioned`) always play solo.
+/// captioned photos (`caption_secs` above 0) play solo.
 pub fn estimate_hero_secs<'e, 'c>(
     entries: impl IntoIterator<Item = &'e PlanEntry>,
     chapter_of: impl Fn(&str) -> &'c str,
@@ -5422,9 +5427,9 @@ mod tests {
 
     #[test]
     fn ineligible_entries_play_solo_in_place() {
-        // Captioned stills, panoramas, clips and motion picks are
-        // ineligible: never grouped, never moved.
-        assert_eq!(groups_of("pcms"), vec![vec![0], vec![1], vec![2], vec![3]]);
+        // Captioned photos, panoramas and clips are ineligible: never
+        // grouped, never moved.
+        assert_eq!(groups_of("pcs"), vec![vec![0], vec![1], vec![2]]);
     }
 
     #[test]
@@ -5440,13 +5445,12 @@ mod tests {
         };
         assert_eq!(collage_candidacy(&still, false, false), Candidacy::Plain);
         assert_eq!(collage_candidacy(&still, false, true), Candidacy::IfJoined);
-        assert_eq!(
-            collage_candidacy(&motion, false, false),
-            Candidacy::IfJoined
-        );
+        // A Live Photo joins on its own and plays its motion in its cell.
+        assert_eq!(collage_candidacy(&motion, false, false), Candidacy::Plain);
         assert_eq!(collage_candidacy(&motion, false, true), Candidacy::IfJoined);
         assert_eq!(collage_candidacy(&clip, false, false), Candidacy::Never);
         assert_eq!(collage_candidacy(&still, true, false), Candidacy::Never);
+        assert_eq!(collage_candidacy(&motion, true, false), Candidacy::Never);
         // A caption does not make a panorama joinable.
         assert_eq!(collage_candidacy(&still, true, true), Candidacy::Never);
         assert_eq!(
@@ -5556,8 +5560,19 @@ mod tests {
         assert!((together - est_one_collage_of_three()).abs() < 1e-9);
     }
 
+    #[test]
+    fn the_estimate_groups_an_uncaptioned_live_photo_like_a_still() {
+        let mut entries: Vec<PlanEntry> = ["a1", "a2", "a3"].map(still_entry).to_vec();
+        entries[0].rendition = Rendition::Motion {
+            trim_start: 0.0,
+            trim_end: 3.0,
+        };
+        let secs = estimate_hero_secs(&entries, letter, |_| None, |_| 0.0, |_| Some(0), NO_CARDS);
+        assert!((secs - est_one_collage_of_three()).abs() < 1e-9, "{secs}");
+    }
+
     /// The estimate of three plain stills in one collage, the yardstick for
-    /// a joined entry that is not plain.
+    /// a collage with a Live Photo or a joined captioned entry.
     fn est_one_collage_of_three() -> f64 {
         let entries: Vec<PlanEntry> = ["a1", "a2", "a3"].map(still_entry).to_vec();
         estimate_hero_secs_with(
@@ -5609,7 +5624,7 @@ mod tests {
             book_layout: Default::default(),
         };
         let g = HeroGrouping::new(&plan, |_| None, |_| Some(0), |_| true);
-        assert_eq!(g.plays_alone(0), Some(PlaysAlone::Motion));
+        assert_eq!(g.plays_alone(0), Some(PlaysAlone::Caption));
         let none = CollageEdits::default();
         // The captioned Live Photo can be joined to the next plain still;
         // a plain still does not offer it as its neighbour.
