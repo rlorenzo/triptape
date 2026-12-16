@@ -1315,8 +1315,8 @@ pub fn render_hero_video(
         f64::INFINITY
     };
     // Group same-chapter stills into collages of up to four, so a day
-    // shows several photos at once instead of a single pick. Clips, Live
-    // Photo motion, panoramas and captioned stills stay solo.
+    // shows several photos at once instead of a single pick. Clips,
+    // panoramas and captioned photos stay solo.
     let mut collage_members: HashMap<String, Vec<String>> = HashMap::new();
     let selected: Vec<&ResolvedEntry> = if opts.short_mode {
         let slots = (budget / still_secs).floor().max(1.0) as usize;
@@ -2956,11 +2956,10 @@ fn cached_segment(
     Ok((out, secs, kind.into()))
 }
 
-/// How an entry may join a collage: a plain still does; a captioned still
-/// or a Live Photo playing its motion only when the user joined it to a
-/// neighbour; a panorama (pans solo) or a clip never does. Same rule as
-/// the plan's timing model and the Story editor, through
-/// [`plan::entry_candidacy`].
+/// How an entry may join a collage: a plain photo (still or Live Photo)
+/// does; a captioned one only when the user joined it to a neighbour; a
+/// panorama (pans solo) or a clip never does. Same rule as the plan's
+/// timing model and the Story editor, through [`plan::entry_candidacy`].
 fn collage_candidacy(e: &ResolvedEntry) -> plan::Candidacy {
     plan::entry_candidacy(&e.entry.rendition, e.aspect, e.caption.as_deref())
 }
@@ -4668,6 +4667,23 @@ mod tests {
         // Blank captions are no captions.
         assert_eq!(collage_candidacy(&with(Some("  "))), plan::Candidacy::Plain);
         assert_eq!(collage_candidacy(&with(None)), plan::Candidacy::Plain);
+    }
+
+    #[test]
+    fn an_uncaptioned_live_photo_joins_a_collage_on_its_own() {
+        let at = |id: &str| ResolvedEntry {
+            taken_at: Some(0),
+            ..card_entry(id, Path::new("s.jpg"))
+        };
+        let mut live = at("live");
+        live.entry.rendition = Rendition::Motion {
+            trim_start: 0.0,
+            trim_end: 3.0,
+        };
+        let still = at("b");
+        let groups = hero_groups(&[&live, &still], |_| 0, &CollageEdits::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
     }
 
     #[test]
