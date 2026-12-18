@@ -22,7 +22,7 @@
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@tailwindcss/vite": "^4.0.0",
     "@tauri-apps/cli": "^2.12.4",
-    "fallow": "3.37.0",
+    "fallow": "3.56.0",
     "jscpd": "5.4.4",
     "svelte": "^5.0.0",
     "svelte-check": "^4.8.1",

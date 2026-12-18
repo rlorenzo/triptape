@@ -2,9 +2,13 @@
   // Loaded by the Svelte tooling, not imported by any module.
   "entry": ["svelte.config.js"],
   // Command-line tools, run from npm scripts and CI.
-  "ignoreDependencies": ["@tauri-apps/cli", "fallow", "jscpd"],
-  // Read only through Svelte's $store syntax, which fallow 3.37 doesn't count.
-  "ignoreExports": [{ "file": "src/lib/store.ts", "exports": ["assetsByTime", "consentGiven"] }],
+  "ignoreDependencies": ["@tauri-apps/cli"],
+  // Read only through Svelte's $store syntax, which fallow doesn't count.
+  "ignoreExports": [
+    { "file": "src/lib/store.ts", "exports": ["assetsByTime", "consentGiven"] },
+    // Used only in a {#snippet} parameter in Export.svelte's markup, which fallow doesn't read.
+    { "file": "src/lib/tauri.ts", "exports": ["SourceProblem"] }
+  ],
   "rules": {
     // A Svelte prop can share a name with a store on purpose.
     "duplicate-exports": "off",

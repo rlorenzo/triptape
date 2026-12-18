@@ -2,7 +2,7 @@ import { derived, writable, type Writable } from "svelte/store";
 import { byTime, dayKey } from "./trip";
 import type { AssetView, BookPresetId, BookVendorId, ExportCmd, ExportSummary, ScanSummary } from "./tauri";
 
-export type Screen = "import" | "library" | "story" | "export" | "settings";
+type Screen = "import" | "library" | "story" | "export" | "settings";
 
 const CONSENT_KEY = "triptape-consent";
 
@@ -108,7 +108,7 @@ const LIVE_COLLAGES_KEY = "triptape-live-collages";
 export const liveCollages = remembered<boolean>(LIVE_COLLAGES_KEY, stored(LIVE_COLLAGES_KEY) !== "false");
 
 /** Background ingest job (public surface of `job://progress` for kind `ingest`). */
-export interface IngestJobState {
+interface IngestJobState {
   id: string;
   progress: number;
   step: string;

@@ -197,7 +197,7 @@ export async function dismissInterruptedExport(projectId: string): Promise<void>
 
 export type ExportCmd = "export_video" | "export_reels" | "export_book" | "export_all";
 
-export interface KeepsakeEligibility {
+interface KeepsakeEligibility {
   enabled: boolean;
   /** Why it can't be made, or why the film will be the short version. */
   reason: string;
@@ -243,7 +243,7 @@ export async function checkSources(projectId: string, cmd: ExportCmd): Promise<S
   };
 }
 
-export interface RelinkResult {
+interface RelinkResult {
   found: number;
   notFound: number;
 }
@@ -326,7 +326,7 @@ export async function getToolNotes(): Promise<string[]> {
   return status.notes;
 }
 
-export interface ExportChoices {
+interface ExportChoices {
   /** Caps the book's pages (book and all only). */
   bookPages?: number;
   /** The book's shape (book and all only); omitted means P1. */
@@ -380,7 +380,7 @@ export async function exportKeepsake(cmd: ExportCmd, projectId: string, choices:
  * same `id` share one collage, shown at its first photo's place. `size` 1
  * plays on its own. Both indices are 0-based.
  */
-export interface FilmGroup {
+interface FilmGroup {
   id: number;
   position: number;
   size: number;
@@ -403,7 +403,7 @@ export interface StoryEntryView extends AssetView {
   filmGroup?: FilmGroup;
 }
 
-export interface ChapterView {
+interface ChapterView {
   key: string;
   title: string;
   place?: string;
@@ -695,7 +695,7 @@ export function onProgress(cb: (e: ProgressEvent) => void): () => void {
 // --- Settings ---------------------------------------------------------------
 
 /** Home, in decimal degrees. Kept on this computer only. */
-export interface Home {
+interface Home {
   lat: number;
   lon: number;
 }
@@ -718,7 +718,7 @@ export interface CacheInfo {
   defaultSegmentCapBytes: number;
 }
 
-export interface ClearResult {
+interface ClearResult {
   removed: number;
   freedBytes: number;
   /** Kept because an export is using them. */
