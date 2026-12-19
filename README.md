@@ -42,6 +42,14 @@ cargo run -p triptape-media --bin triptape -- export --db trip.db --out ~/Movies
 # cvs also allows CVS Photo's 20-page book (--pages 20);
 # the default, generic, uses the widest margins.
 cargo run -p triptape-media --bin triptape -- export --db trip.db --out ~/Movies/TripTape/trip --only book --vendor shutterfly --pages 111
+# Before rendering, check for low-resolution photos and upscale them with
+# Upscayl (local, free): check, build a before/after page for approval, then
+# install non-destructively. See .claude/skills/photo-upscale/SKILL.md.
+python3 scripts/upscale-photos.py check ~/trip/photos --book ~/Movies/TripTape/trip/book/book.json
+# Optionally save approved upscales into Apple Photos as revertible edits of
+# the same photos (macOS; folder must be an osxphotos export), originals
+# archived first. Start with --dry-run, then --limit 1.
+python3 scripts/upscale-photos.py photos-replace ~/trip/photos --work ~/upscale-work --approved approved.json --archive ~/photo-originals --dry-run
 # A year in review: draft the year's events (trips, days out, everyday
 # moments, each with a share of the book in pages), edit events.json, then
 # make the book from it. The book is told event by event, without a map.

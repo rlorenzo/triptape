@@ -49,3 +49,7 @@ exports/
 
 # Browser-automation session logs and screenshots
 .playwright-mcp/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
