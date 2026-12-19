@@ -8,7 +8,7 @@ the source of truth until code exists.
 
 ## Run (Sprint 6)
 
-Prerequisites: Rust toolchain, Node 20 + npm, `exiftool` 13.55, and the
+Prerequisites: Rust toolchain, Node 26 (see `.nvmrc`) + npm, `exiftool` 13.55, and the
 pinned FFmpeg/ffprobe 9.0.2 and Typst 0.15.1 sidecars from
 `./scripts/fetch-sidecars` (on an Apple silicon Mac the pinned FFmpeg needs
 Rosetta 2). Without the sidecars, builds still work and the app falls back
